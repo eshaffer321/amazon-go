@@ -795,3 +795,20 @@ func TestParseOrderListDoesNotFalsePositiveOnCaptchaPhraseInProductTitle(t *test
 		t.Fatalf("ParseOrderList() got %#v, want 1 order", orders)
 	}
 }
+
+func TestParseLegacyOrderDetailsDoesNotFalsePositiveOnCaptchaPhraseInProductTitle(t *testing.T) {
+	html := `<html><body>
+		<div>Order #114-9733092-9360267</div>
+		<div>Order placed November 26, 2025</div>
+		<div>Grand Total: $19.99</div>
+		<a href="/dp/B09XV8WDY6">Puzzle Book: Enter the Characters You See Below</a>
+	</body></html>`
+
+	order, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("ParseOrderDetails() unexpected error: %v", err)
+	}
+	if order.ID != "114-9733092-9360267" || len(order.Items) != 1 {
+		t.Fatalf("ParseOrderDetails() got %#v, want 1 item for order 114-9733092-9360267", order)
+	}
+}

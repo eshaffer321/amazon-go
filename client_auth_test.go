@@ -713,6 +713,7 @@ func TestHealthCheckReturnsTypedErrors(t *testing.T) {
 		{"200 sign-in page", http.StatusOK, signInPageHTML, ErrSignInRequired},
 		{"200 mfa page", http.StatusOK, mfaPageHTML, ErrSignInRequired},
 		{"200 captcha page", http.StatusOK, captchaPageHTML, ErrBlocked},
+		{"204 no content", http.StatusNoContent, "", ErrBlocked},
 		{"503 captcha page", http.StatusServiceUnavailable, captchaPageHTML, ErrBlocked},
 	}
 

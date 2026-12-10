@@ -394,10 +394,21 @@ func (c *Client) HealthCheck() error {
 	}
 
 	// Try to fetch and validate the orders page
-	if _, err := c.getDocument(ordersURL); err != nil {
+	resp, err := c.get(ordersURL)
+	if err != nil {
+		return fmt.Errorf("health check failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check failed: unexpected status %d: %w", resp.StatusCode, ErrBlocked)
+	}
+
+	if _, err := parseAndCheckAmazonPage(resp.Body); err != nil {
 		return fmt.Errorf("health check failed: %w", err)
 	}
 
+	c.persistResponseCookies(resp)
 	return nil
 }
 

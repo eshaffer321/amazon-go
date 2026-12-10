@@ -575,8 +575,9 @@ func checkAmazonPage(doc *goquery.Document) error {
 	hasRecognizedContent := doc.Find(
 		".js-order-card, .order-card, "+
 			"#od-subtotals, [data-component='chargeSummary'], [data-component='shipments'], [data-component='shipmentsLeftGrid'], "+
-			".apx-transactions-line-item-component-container, .apx-transactions-sleeve-header-container, .apx-transaction-date-container",
-	).Length() > 0
+			".apx-transactions-line-item-component-container, .apx-transactions-sleeve-header-container, .apx-transaction-date-container, "+
+			"a[href*='/dp/'], a[href*='asin=']",
+	).Length() > 0 || extractOrderIDFromText(text) != ""
 
 	hasCaptchaText := !hasRecognizedContent && (strings.Contains(text, "enter the characters you see below") ||
 		strings.Contains(text, "type the characters you see in this image") ||
