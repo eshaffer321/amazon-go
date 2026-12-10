@@ -16,7 +16,7 @@ Audit changes as a skeptical Staff Engineer. Flag only concrete failure modes, b
 - **Negative classification over rigid shells:** Do not require strict positive page shells (such as `<title>Your Payments</title>`) that break minimal fixtures or Amazon markup variations. Keep loose text-only captcha phrase heuristics gated when recognized order/transaction DOM containers are present, and never let arbitrary echoed text (such as an order ID) suppress a block notice.
 
 ## 2. Cookie-Jar & Credential Safety
-- **Validate before persisting cookies:** Never call `CookieStore.UpdateFromResponse` or `CookieStore.Save` before HTTP status, redirect, and HTML page validation all succeed. Rejected responses (200 sign-in/MFA/captcha, 401/403, exhausted 429, non-2xx, auth/captcha redirects) must leave both in-memory cookies and the saved cookie file untouched.
+- **Validate before persisting response cookies:** Never call `CookieStore.UpdateFromResponse` or persist response-derived cookies with `CookieStore.Save` before HTTP status, redirect, and HTML page validation all succeed. Rejected responses (200 sign-in/MFA/captcha, 401/403, exhausted 429, non-2xx, auth/captcha redirects) must leave both in-memory cookies and the saved cookie file untouched. Explicit manual imports (`ImportFromCurl`, `ImportFromCookieHeader` in `auth.go`) have no HTTP response and are outside this rule.
 - **No secret leakage:** Flag logging, formatting, or returning raw Amazon cookies, `Cookie`/`Set-Cookie` headers, or browser session tokens in `slog` records, errors, or CLI output.
 - **Cookie scoping:** Preserve expiration, `Secure`, domain, and path matching via `CookieStore.CookiesForURL` (`auth.go`).
 
