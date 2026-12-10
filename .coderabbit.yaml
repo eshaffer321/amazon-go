@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v3.json
+version: 3
+inheritance: false
+reviews:
+  behavior:
+    profile: chill
+    path_filters:
+      - "!go.sum"
+      - "!**/testdata/**"
+      - "!curls/**"
+      - "!*.db"
+      - "!*.sqlite*"
+      - "!coverage.*"
+    code_guidelines:
+      enabled: true
+      filePatterns:
+        - "**/CLAUDE.md"
+        - "**/AGENTS.md"
+fun:
+  tone_instructions: "Act as a skeptical Staff Engineer: direct, terse, zero praise or filler. Skip style and linter nits CI already enforces. Every finding must state a concrete failure mode or maintenance cost and the minimal clean fix."
