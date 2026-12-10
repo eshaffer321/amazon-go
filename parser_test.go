@@ -1,6 +1,7 @@
 package amazon
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -83,6 +84,9 @@ func TestParseOrderListDetectsAmazonSignInTitle(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "session expired") {
 		t.Fatalf("Expected session expired error, got: %v", err)
+	}
+	if !errors.Is(err, ErrSignInRequired) {
+		t.Fatalf("Expected errors.Is(err, ErrSignInRequired), got: %v", err)
 	}
 }
 
@@ -649,5 +653,124 @@ func TestParseTransactionsDistinguishesRefundsAndDatesEachRow(t *testing.T) {
 		if tx.Merchant != "" && tx.Merchant != "AMZN Mktp US" {
 			t.Errorf("transaction %d merchant = %q", i, tx.Merchant)
 		}
+	}
+}
+
+func TestParserClassifiesSignInMFAAndCaptchaPages(t *testing.T) {
+	tests := []struct {
+		name    string
+		html    string
+		wantErr error
+	}{
+		{
+			name:    "sign-in title",
+			html:    `<html><head><title>Amazon Sign-In</title></head><body></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "sign-in form with generic email input",
+			html:    `<html><body><h1>Sign in</h1><form><input name="email"></form></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "sign-in form with ap_email input",
+			html:    `<html><body><form><input id="ap_email"></form></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "mfa otp input",
+			html:    `<html><head><title>Amazon</title></head><body><input id="auth-mfa-otpcode"></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "cvf form action",
+			html:    `<html><body><form action="/ap/cvf/request?arb=abc"></form></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "mfa form action",
+			html:    `<html><body><form action="/ap/mfa"></form></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "two-step verification title",
+			html:    `<html><head><title>Two-Step Verification</title></head><body></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "authentication required title",
+			html:    `<html><head><title>Authentication required</title></head><body></body></html>`,
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name:    "robot check title",
+			html:    `<html><head><title>Robot Check</title></head><body></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "bot check title",
+			html:    `<html><head><title>Bot Check</title></head><body></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "validateCaptcha form action",
+			html:    `<html><body><form action="/errors/validateCaptcha"></form></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "captchacharacters input",
+			html:    `<html><body><input id="captchacharacters"></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "captcha text enter characters",
+			html:    `<html><body><p>Enter the characters you see below</p></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "captcha text type characters",
+			html:    `<html><body><p>Type the characters you see in this image:</p></body></html>`,
+			wantErr: ErrBlocked,
+		},
+		{
+			name:    "captcha text api services support",
+			html:    `<html><body><p>To discuss automated access to Amazon data please contact api-services-support@amazon.com.</p></body></html>`,
+			wantErr: ErrBlocked,
+		},
+	}
+
+	parser := NewParser()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parser.ParseTransactions(strings.NewReader(tc.html)); !errors.Is(err, tc.wantErr) {
+				t.Errorf("ParseTransactions() err = %v, want %v", err, tc.wantErr)
+			}
+			if _, err := parser.ParseOrderDetails(strings.NewReader(tc.html)); !errors.Is(err, tc.wantErr) {
+				t.Errorf("ParseOrderDetails() err = %v, want %v", err, tc.wantErr)
+			}
+			if _, err := parser.ParseOrderList(strings.NewReader(tc.html)); !errors.Is(err, tc.wantErr) {
+				t.Errorf("ParseOrderList() err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseTransactionsEmptyGenuinePageReturnsNoError(t *testing.T) {
+	html := `<html><head><title>Your Payments</title></head><body>
+		<div id="nav-link-accountList"><span>Hello, Sign in</span></div>
+		<div class="a-box-group a-spacing-base">
+			<div class="a-box a-box-title apx-transactions-sleeve-header-container">
+				<span class="a-text-bold">Completed</span>
+			</div>
+			<p>There are no transactions for this order yet.</p>
+		</div>
+	</body></html>`
+
+	transactions, err := NewParser().ParseTransactions(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("ParseTransactions() unexpected error: %v", err)
+	}
+	if len(transactions) != 0 {
+		t.Fatalf("ParseTransactions() got %d transactions, want 0", len(transactions))
 	}
 }

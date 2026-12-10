@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added exported sentinel errors `ErrSignInRequired` and `ErrBlocked` so callers can distinguish genuine empty results from expired sessions, MFA/CVF challenges, robot-check/captcha pages, exhausted `429` rate limits, and non-2xx HTTP responses via `errors.Is`.
+
+### Fixed
+- `ParseTransactions`, `ParseOrderDetails`, `ParseOrderList`, and `HealthCheck` now share a unified Amazon page classifier that detects sign-in, MFA/CVF, and robot-check/captcha HTML pages instead of returning empty results with a `nil` error.
+- `Client` HTTP handling now validates non-2xx statuses, checks redirected sign-in/MFA/CVF/captcha URLs, returns an `ErrBlocked` error when `429` retries are exhausted (instead of a closed response with `nil` error), and avoids overwriting saved cookies from rejected or redirected responses.
+- Composite fetchers (`FetchOrderWithTransactions`, `FetchAllTransactions`, `FetchOrders`, and year summary fetching) now fail fast on `ErrSignInRequired` and `ErrBlocked` instead of logging a warning and continuing to send requests.
+
 ## [0.5.0] - 2026-10-13
 
 ### Added

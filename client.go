@@ -1,6 +1,7 @@
 package amazon
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,16 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrSignInRequired indicates that Amazon rejected the request due to missing
+// or expired authentication (such as a sign-in page, MFA/CVF challenge,
+// sign-in redirect, or HTTP 401/403 status).
+var ErrSignInRequired = errors.New("amazon sign-in required")
+
+// ErrBlocked indicates that Amazon blocked, throttled, or returned an
+// unexpected non-2xx response (such as a robot-check/captcha page, HTTP 503,
+// or exhausted HTTP 429 retries).
+var ErrBlocked = errors.New("amazon request blocked")
 
 const (
 	baseURL           = "https://www.amazon.com"
@@ -210,10 +221,15 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 	// Set cookies
 	c.setCookies(req)
 
+	maxRetries := c.maxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
 	var resp *http.Response
 	var err error
 
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			c.logger.Warn("retrying request",
 				"attempt", attempt,
@@ -227,17 +243,33 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 			continue
 		}
 
-		// Check for rate limiting or auth errors
+		// Check for rate limiting
 		if resp.StatusCode == http.StatusTooManyRequests {
-			c.logger.Warn("rate limited, waiting before retry")
 			resp.Body.Close()
+			if attempt == maxRetries {
+				return nil, fmt.Errorf("rate limited after %d attempts (status %d): %w", maxRetries+1, resp.StatusCode, ErrBlocked)
+			}
+			c.logger.Warn("rate limited, waiting before retry",
+				"attempt", attempt+1,
+				"url", req.URL.String(),
+			)
 			time.Sleep(5 * time.Second)
 			continue
 		}
 
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 			resp.Body.Close()
-			return nil, fmt.Errorf("authentication failed: cookies may be expired (status %d)", resp.StatusCode)
+			return nil, fmt.Errorf("authentication failed: cookies may be expired (status %d): %w", resp.StatusCode, ErrSignInRequired)
+		}
+
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			resp.Body.Close()
+			return nil, fmt.Errorf("unexpected HTTP status %d: %w", resp.StatusCode, ErrBlocked)
+		}
+
+		if redirectErr := checkAmazonRedirectURL(resp.Request); redirectErr != nil {
+			resp.Body.Close()
+			return nil, redirectErr
 		}
 
 		// Success
@@ -245,7 +277,7 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("request failed after %d attempts: %w", c.maxRetries+1, err)
+		return nil, fmt.Errorf("request failed after %d attempts: %w", maxRetries+1, err)
 	}
 
 	// Update cookies from response
@@ -301,10 +333,30 @@ func (c *Client) get(url string) (*http.Response, error) {
 	return c.doRequest(req)
 }
 
+// checkAmazonRedirectURL inspects the final request URL after redirects for
+// Amazon sign-in, MFA/CVF, or captcha paths.
+func checkAmazonRedirectURL(req *http.Request) error {
+	if req == nil || req.URL == nil {
+		return nil
+	}
+	path := strings.ToLower(req.URL.Path)
+	switch {
+	case strings.Contains(path, "/ap/signin"),
+		strings.Contains(path, "/ap/mfa"),
+		strings.Contains(path, "/ap/cvf/"),
+		strings.HasSuffix(path, "/ap/cvf"):
+		return fmt.Errorf("amazon redirected to sign-in or verification page (%s): %w", req.URL.Path, ErrSignInRequired)
+	case strings.Contains(path, "/errors/validatecaptcha"):
+		return fmt.Errorf("amazon redirected to captcha page (%s): %w", req.URL.Path, ErrBlocked)
+	default:
+		return nil
+	}
+}
+
 // HealthCheck verifies that the client can authenticate with Amazon
 func (c *Client) HealthCheck() error {
 	if !c.cookieStore.HasEssentialCookies() {
-		return fmt.Errorf("missing essential cookies: please import cookies from a browser session")
+		return fmt.Errorf("missing essential cookies: please import cookies from a browser session: %w", ErrSignInRequired)
 	}
 
 	// Try to fetch the orders page
@@ -314,25 +366,8 @@ func (c *Client) HealthCheck() error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health check failed: unexpected status %d", resp.StatusCode)
-	}
-
-	// Read body to check if we got the actual orders page or a login redirect
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("health check failed: could not read response: %w", err)
-	}
-
-	bodyStr := string(body)
-
-	// Amazon returns 200 with login page when cookies are expired.
-	isLoginPage := isAmazonLoginText(bodyStr) &&
-		!strings.Contains(bodyStr, "js-order-card") &&
-		!strings.Contains(bodyStr, "Your Orders")
-
-	if isLoginPage {
-		return fmt.Errorf("authentication failed: cookies are expired, please re-import cookies from browser")
+	if err := checkAmazonPageReader(resp.Body); err != nil {
+		return fmt.Errorf("health check failed: %w", err)
 	}
 
 	return nil

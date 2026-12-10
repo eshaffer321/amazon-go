@@ -25,8 +25,8 @@ func (p *Parser) ParseOrderList(r io.Reader) ([]*OrderSummary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse HTML: %w", err)
 	}
-	if isAmazonLoginPage(doc) {
-		return nil, fmt.Errorf("amazon session expired: received sign-in page")
+	if err := checkAmazonPage(doc); err != nil {
+		return nil, err
 	}
 
 	var orders []*OrderSummary
@@ -148,8 +148,8 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse HTML: %w", err)
 	}
-	if isAmazonLoginPage(doc) {
-		return nil, fmt.Errorf("amazon session expired: received sign-in page")
+	if err := checkAmazonPage(doc); err != nil {
+		return nil, err
 	}
 
 	order := &Order{}
@@ -532,18 +532,65 @@ func parseLabeledPrice(text, labelPattern string) float64 {
 	return parsePrice(matches[len(matches)-1])
 }
 
-func isAmazonLoginPage(doc *goquery.Document) bool {
-	title := strings.TrimSpace(doc.Find("title").First().Text())
-	text := doc.Text()
-	hasLoginInputs := doc.Find("input#ap_email, input[name='email'], input#ap_password, input[name='password']").Length() > 0
-	return isAmazonLoginText(title) || (strings.Contains(text, "Sign in") && hasLoginInputs)
+// checkAmazonPage inspects a parsed HTML document for Amazon sign-in, MFA/CVF,
+// or robot-check/captcha pages and returns an error wrapping ErrSignInRequired
+// or ErrBlocked when detected.
+func checkAmazonPage(doc *goquery.Document) error {
+	if doc == nil {
+		return nil
+	}
+
+	title := strings.ToLower(strings.TrimSpace(doc.Find("title").First().Text()))
+	text := strings.ToLower(doc.Text())
+
+	var hasAuthFormAction, hasCaptchaFormAction bool
+	doc.Find("form[action]").Each(func(_ int, form *goquery.Selection) {
+		action, _ := form.Attr("action")
+		lowerAction := strings.ToLower(action)
+		if strings.Contains(lowerAction, "/ap/cvf/") ||
+			strings.HasSuffix(lowerAction, "/ap/cvf") ||
+			strings.Contains(lowerAction, "/ap/cvf?") ||
+			strings.Contains(lowerAction, "/ap/mfa") {
+			hasAuthFormAction = true
+		}
+		if strings.Contains(lowerAction, "validatecaptcha") {
+			hasCaptchaFormAction = true
+		}
+	})
+
+	hasAmazonLoginInputs := doc.Find("input#ap_email, input#ap_password").Length() > 0
+	hasGenericLoginInputs := doc.Find("input[name='email'], input[name='password']").Length() > 0
+	hasMFAChallenge := doc.Find("input#auth-mfa-otpcode").Length() > 0 ||
+		hasAuthFormAction ||
+		strings.Contains(title, "two-step verification") ||
+		strings.Contains(title, "authentication required")
+
+	if strings.Contains(title, "amazon sign-in") ||
+		hasAmazonLoginInputs ||
+		(strings.Contains(text, "sign in") && hasGenericLoginInputs) ||
+		hasMFAChallenge {
+		return fmt.Errorf("amazon session expired: received sign-in or verification page: %w", ErrSignInRequired)
+	}
+
+	if strings.Contains(title, "robot check") ||
+		strings.Contains(title, "bot check") ||
+		hasCaptchaFormAction ||
+		doc.Find("input#captchacharacters").Length() > 0 ||
+		strings.Contains(text, "enter the characters you see below") ||
+		strings.Contains(text, "type the characters you see in this image") ||
+		strings.Contains(text, "api-services-support@amazon.com") {
+		return fmt.Errorf("received robot-check/captcha page: %w", ErrBlocked)
+	}
+
+	return nil
 }
 
-func isAmazonLoginText(text string) bool {
-	lower := strings.ToLower(text)
-	return strings.Contains(lower, "amazon sign-in") ||
-		strings.Contains(lower, "ap_email") ||
-		strings.Contains(lower, "ap_password")
+func checkAmazonPageReader(r io.Reader) error {
+	doc, err := goquery.NewDocumentFromReader(r)
+	if err != nil {
+		return fmt.Errorf("failed to parse HTML: %w", err)
+	}
+	return checkAmazonPage(doc)
 }
 
 // ParseTransactions parses the transactions page for an order
@@ -552,6 +599,9 @@ func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
 	doc, err := goquery.NewDocumentFromReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse HTML: %w", err)
+	}
+	if err := checkAmazonPage(doc); err != nil {
+		return nil, err
 	}
 
 	var transactions []*Transaction

@@ -2,11 +2,16 @@ package amazon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"time"
 )
+
+func isAuthOrBlockError(err error) bool {
+	return errors.Is(err, ErrSignInRequired) || errors.Is(err, ErrBlocked)
+}
 
 // FetchOptions specifies options for fetching orders
 type FetchOptions struct {
@@ -55,6 +60,9 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 
 		order, err := c.fetchOrderDetails(summary.ID, parser)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return orders, err
+			}
 			c.logger.Warn("failed to fetch order details",
 				"orderID", summary.ID,
 				"error", err,
@@ -102,6 +110,9 @@ func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]
 
 		summaries, err := c.fetchYearOrders(year, parser, opts)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return allSummaries, err
+			}
 			c.logger.Warn("failed to fetch orders for year",
 				"year", year,
 				"error", err,
@@ -268,6 +279,10 @@ func (c *Client) GetOrderYears(ctx context.Context) ([]int, error) {
 	}
 	defer resp.Body.Close()
 
+	if err := checkAmazonPageReader(resp.Body); err != nil {
+		return nil, fmt.Errorf("failed to validate orders page: %w", err)
+	}
+
 	// For now, return reasonable defaults
 	// Could enhance to parse the year dropdown from the page
 	currentYear := time.Now().Year()
@@ -328,6 +343,9 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	// Fetch transactions
 	transactions, err := c.FetchTransactions(ctx, orderID)
 	if err != nil {
+		if isAuthOrBlockError(err) {
+			return nil, nil, err
+		}
 		c.logger.Warn("failed to fetch transactions", "orderID", orderID, "error", err)
 		// Return order without transactions if transaction fetch fails
 		return order, nil, nil
@@ -349,6 +367,9 @@ func (c *Client) FetchAllTransactions(ctx context.Context, orderIDs []string) (m
 
 		transactions, err := c.FetchTransactions(ctx, orderID)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return result, err
+			}
 			c.logger.Warn("failed to fetch transactions for order",
 				"orderID", orderID,
 				"error", err,
