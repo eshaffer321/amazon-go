@@ -737,6 +737,11 @@ func TestParserClassifiesSignInMFAAndCaptchaPages(t *testing.T) {
 			html:    `<html><body><p>To discuss automated access to Amazon data please contact api-services-support@amazon.com.</p></body></html>`,
 			wantErr: ErrBlocked,
 		},
+		{
+			name:    "captcha text with echoed order ID still blocked",
+			html:    `<html><body><div>Order #114-9733092-9360267</div><p>To discuss automated access to Amazon data please contact api-services-support@amazon.com.</p></body></html>`,
+			wantErr: ErrBlocked,
+		},
 	}
 
 	parser := NewParser()
