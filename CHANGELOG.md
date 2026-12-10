@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Added
 - Added exported sentinel errors `ErrSignInRequired` and `ErrBlocked` so callers can distinguish genuine empty results from expired sessions, MFA/CVF challenges, robot-check/captcha pages, exhausted `429` rate limits, and non-2xx HTTP responses via `errors.Is`.
 
