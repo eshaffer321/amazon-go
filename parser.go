@@ -21,14 +21,14 @@ func NewParser() *Parser {
 
 // ParseOrderList parses the order list page and returns order summaries
 func (p *Parser) ParseOrderList(r io.Reader) ([]*OrderSummary, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
+	doc, err := parseAndCheckAmazonPage(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %w", err)
+		return nil, err
 	}
-	if isAmazonLoginPage(doc) {
-		return nil, fmt.Errorf("amazon session expired: received sign-in page")
-	}
+	return p.parseOrderListDoc(doc), nil
+}
 
+func (p *Parser) parseOrderListDoc(doc *goquery.Document) []*OrderSummary {
 	var orders []*OrderSummary
 
 	// Find all order cards. The legacy no-JS page uses .js-order-card and still
@@ -44,7 +44,7 @@ func (p *Parser) ParseOrderList(r io.Reader) ([]*OrderSummary, error) {
 		}
 	})
 
-	return orders, nil
+	return orders
 }
 
 // parseOrderCard extracts order summary from an order card element
@@ -144,14 +144,14 @@ func (p *Parser) parseOrderCard(s *goquery.Selection) (*OrderSummary, error) {
 
 // ParseOrderDetails parses the order details page and returns a full order
 func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
+	doc, err := parseAndCheckAmazonPage(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %w", err)
+		return nil, err
 	}
-	if isAmazonLoginPage(doc) {
-		return nil, fmt.Errorf("amazon session expired: received sign-in page")
-	}
+	return p.parseOrderDetailsDoc(doc), nil
+}
 
+func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
 	order := &Order{}
 
 	// Extract order ID from the page
@@ -182,7 +182,7 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	p.parseShipmentItems(doc, order)
 	p.parseLegacyItems(doc, order)
 
-	return order, nil
+	return order
 }
 
 // parseOrderSummary extracts pricing info from the order summary section
@@ -532,27 +532,90 @@ func parseLabeledPrice(text, labelPattern string) float64 {
 	return parsePrice(matches[len(matches)-1])
 }
 
-func isAmazonLoginPage(doc *goquery.Document) bool {
-	title := strings.TrimSpace(doc.Find("title").First().Text())
-	text := doc.Text()
-	hasLoginInputs := doc.Find("input#ap_email, input[name='email'], input#ap_password, input[name='password']").Length() > 0
-	return isAmazonLoginText(title) || (strings.Contains(text, "Sign in") && hasLoginInputs)
+// checkAmazonPage inspects a parsed HTML document for Amazon sign-in, MFA/CVF,
+// or robot-check/captcha pages and returns an error wrapping ErrSignInRequired
+// or ErrBlocked when detected.
+func checkAmazonPage(doc *goquery.Document) error {
+	if doc == nil {
+		return nil
+	}
+
+	title := strings.ToLower(strings.TrimSpace(doc.Find("title").First().Text()))
+	text := strings.ToLower(doc.Text())
+
+	var hasAuthFormAction, hasCaptchaFormAction bool
+	doc.Find("form[action]").Each(func(_ int, form *goquery.Selection) {
+		action, _ := form.Attr("action")
+		lowerAction := strings.ToLower(action)
+		if strings.Contains(lowerAction, "/ap/cvf/") ||
+			strings.HasSuffix(lowerAction, "/ap/cvf") ||
+			strings.Contains(lowerAction, "/ap/cvf?") ||
+			strings.Contains(lowerAction, "/ap/mfa") {
+			hasAuthFormAction = true
+		}
+		if strings.Contains(lowerAction, "validatecaptcha") {
+			hasCaptchaFormAction = true
+		}
+	})
+
+	hasAmazonLoginInputs := doc.Find("input#ap_email, input#ap_password").Length() > 0
+	hasGenericLoginInputs := doc.Find("input[name='email'], input[name='password']").Length() > 0
+	hasMFAChallenge := doc.Find("input#auth-mfa-otpcode").Length() > 0 ||
+		hasAuthFormAction ||
+		strings.Contains(title, "two-step verification") ||
+		strings.Contains(title, "authentication required")
+
+	if strings.Contains(title, "amazon sign-in") ||
+		hasAmazonLoginInputs ||
+		(strings.Contains(text, "sign in") && hasGenericLoginInputs) ||
+		hasMFAChallenge {
+		return fmt.Errorf("amazon session expired: received sign-in or verification page: %w", ErrSignInRequired)
+	}
+
+	hasRecognizedContent := doc.Find(
+		".js-order-card, .order-card, "+
+			"#od-subtotals, [data-component='chargeSummary'], [data-component='shipments'], [data-component='shipmentsLeftGrid'], "+
+			".apx-transactions-line-item-component-container, .apx-transactions-sleeve-header-container, .apx-transaction-date-container, "+
+			"a[href*='/dp/'], a[href*='asin=']",
+	).Length() > 0
+
+	hasCaptchaText := !hasRecognizedContent && (strings.Contains(text, "enter the characters you see below") ||
+		strings.Contains(text, "type the characters you see in this image") ||
+		strings.Contains(text, "api-services-support@amazon.com"))
+
+	if strings.Contains(title, "robot check") ||
+		strings.Contains(title, "bot check") ||
+		hasCaptchaFormAction ||
+		doc.Find("input#captchacharacters").Length() > 0 ||
+		hasCaptchaText {
+		return fmt.Errorf("received robot-check/captcha page: %w", ErrBlocked)
+	}
+
+	return nil
 }
 
-func isAmazonLoginText(text string) bool {
-	lower := strings.ToLower(text)
-	return strings.Contains(lower, "amazon sign-in") ||
-		strings.Contains(lower, "ap_email") ||
-		strings.Contains(lower, "ap_password")
+func parseAndCheckAmazonPage(r io.Reader) (*goquery.Document, error) {
+	doc, err := goquery.NewDocumentFromReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse HTML: %w", err)
+	}
+	if err := checkAmazonPage(doc); err != nil {
+		return nil, err
+	}
+	return doc, nil
 }
 
 // ParseTransactions parses the transactions page for an order
 // Returns all payment transactions associated with the order
 func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
+	doc, err := parseAndCheckAmazonPage(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %w", err)
+		return nil, err
 	}
+	return p.parseTransactionsDoc(doc), nil
+}
+
+func (p *Parser) parseTransactionsDoc(doc *goquery.Document) []*Transaction {
 
 	var transactions []*Transaction
 	var currentStatus string
@@ -638,7 +701,7 @@ func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
 		transactions = p.parseTransactionsAlternative(doc)
 	}
 
-	return transactions, nil
+	return transactions
 }
 
 // parseTransactionsAlternative tries alternative selectors for transaction parsing

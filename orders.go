@@ -2,11 +2,16 @@ package amazon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"time"
 )
+
+func isAuthOrBlockError(err error) bool {
+	return errors.Is(err, ErrSignInRequired) || errors.Is(err, ErrBlocked)
+}
 
 // FetchOptions specifies options for fetching orders
 type FetchOptions struct {
@@ -55,6 +60,9 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 
 		order, err := c.fetchOrderDetails(summary.ID, parser)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return orders, err
+			}
 			c.logger.Warn("failed to fetch order details",
 				"orderID", summary.ID,
 				"error", err,
@@ -102,6 +110,9 @@ func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]
 
 		summaries, err := c.fetchYearOrders(year, parser, opts)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return allSummaries, err
+			}
 			c.logger.Warn("failed to fetch orders for year",
 				"year", year,
 				"error", err,
@@ -187,17 +198,12 @@ func (c *Client) fetchYearOrders(year int, parser *Parser, opts FetchOptions) ([
 			"url", orderURL,
 		)
 
-		resp, err := c.get(orderURL)
+		doc, err := c.getDocument(orderURL)
 		if err != nil {
 			return allSummaries, fmt.Errorf("failed to fetch orders: %w", err)
 		}
 
-		summaries, err := parser.ParseOrderList(resp.Body)
-		resp.Body.Close()
-
-		if err != nil {
-			return allSummaries, fmt.Errorf("failed to parse order list: %w", err)
-		}
+		summaries := parser.parseOrderListDoc(doc)
 
 		// No more orders found
 		if len(summaries) == 0 {
@@ -241,16 +247,12 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 	q.Set("orderID", orderID)
 	u.RawQuery = q.Encode()
 
-	resp, err := c.get(u.String())
+	doc, err := c.getDocument(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch order details: %w", err)
 	}
-	defer resp.Body.Close()
 
-	order, err := parser.ParseOrderDetails(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse order details: %w", err)
-	}
+	order := parser.parseOrderDetailsDoc(doc)
 
 	// The printable summary page can contain other orderID links; the requested
 	// order ID is the reliable identity for this fetch.
@@ -261,12 +263,10 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 
 // GetOrderYears returns the list of years that have orders
 func (c *Client) GetOrderYears(ctx context.Context) ([]int, error) {
-	// Fetch the order list page and parse available year filters
-	resp, err := c.get(ordersURL)
-	if err != nil {
+	// Fetch and validate the order list page
+	if _, err := c.getDocument(ordersURL); err != nil {
 		return nil, fmt.Errorf("failed to fetch orders page: %w", err)
 	}
-	defer resp.Body.Close()
 
 	// For now, return reasonable defaults
 	// Could enhance to parse the year dropdown from the page
@@ -292,16 +292,12 @@ func (c *Client) FetchTransactions(ctx context.Context, orderID string) ([]*Tran
 
 	c.logger.Debug("fetching transactions", "orderID", orderID, "url", u.String())
 
-	resp, err := c.get(u.String())
+	doc, err := c.getDocument(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch transactions: %w", err)
 	}
-	defer resp.Body.Close()
 
-	transactions, err := parser.ParseTransactions(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse transactions: %w", err)
-	}
+	transactions := parser.parseTransactionsDoc(doc)
 
 	// Ensure order ID is set on all transactions
 	for _, tx := range transactions {
@@ -328,6 +324,9 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	// Fetch transactions
 	transactions, err := c.FetchTransactions(ctx, orderID)
 	if err != nil {
+		if isAuthOrBlockError(err) {
+			return nil, nil, err
+		}
 		c.logger.Warn("failed to fetch transactions", "orderID", orderID, "error", err)
 		// Return order without transactions if transaction fetch fails
 		return order, nil, nil
@@ -349,6 +348,9 @@ func (c *Client) FetchAllTransactions(ctx context.Context, orderIDs []string) (m
 
 		transactions, err := c.FetchTransactions(ctx, orderID)
 		if err != nil {
+			if isAuthOrBlockError(err) {
+				return result, err
+			}
 			c.logger.Warn("failed to fetch transactions for order",
 				"orderID", orderID,
 				"error", err,

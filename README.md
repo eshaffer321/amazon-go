@@ -216,6 +216,14 @@ Amazon orders can have multiple payment transactions, such as split shipments or
 
 ```go
 transactions, err := client.FetchTransactions(ctx, "114-1234567-1234567")
+if errors.Is(err, amazon.ErrSignInRequired) {
+    // Session expired or Amazon served a sign-in / MFA challenge; re-import cookies.
+    return err
+}
+if errors.Is(err, amazon.ErrBlocked) {
+    // Amazon served a robot-check/captcha page, rate-limited (429), or returned a non-2xx status.
+    return err
+}
 if err != nil {
     panic(err)
 }
@@ -224,6 +232,8 @@ for _, tx := range transactions {
     fmt.Printf("%s: $%.2f on %s\n", tx.OrderID, tx.Amount, tx.Date.Format("Jan 2"))
 }
 ```
+
+`ErrSignInRequired` and `ErrBlocked` are returned consistently across `Client` and `Parser` methods (including `FetchTransactions`, `FetchOrder`, `FetchOrderWithTransactions`, `FetchOrders`, `FetchAllTransactions`, and `HealthCheck`), so callers can distinguish a genuine order with no payment transactions yet (`len(transactions) == 0, err == nil`) from an expired session or Amazon block.
 
 Order summary and item-detail scraping are the primary verified path. Transaction pages can be more variable and should be tested against your account before relying on them for reconciliation.
 
