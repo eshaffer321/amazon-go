@@ -238,10 +238,11 @@ func TestClientFetchTransactionsErrorsAndEmptyPage(t *testing.T) {
 			wantErrContain: "429",
 		},
 		{
-			name: "redirect to /ap/signin",
+			name: "redirect to /ap/signin stops before following",
 			roundTrip: func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/ap/signin" {
-					return htmlResponse(req, http.StatusOK, `<html><body>generic</body></html>`), nil
+					t.Errorf("unexpected follow-up request to %s", req.URL.Path)
+					return htmlResponse(req, http.StatusServiceUnavailable, ""), nil
 				}
 				resp := htmlResponse(req, http.StatusFound, "")
 				resp.Header.Set("Location", "https://www.amazon.com/ap/signin?openid.ns=test")
@@ -250,10 +251,11 @@ func TestClientFetchTransactionsErrorsAndEmptyPage(t *testing.T) {
 			wantErr: ErrSignInRequired,
 		},
 		{
-			name: "redirect to /ap/mfa",
+			name: "redirect to /ap/mfa stops before following",
 			roundTrip: func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/ap/mfa" {
-					return htmlResponse(req, http.StatusOK, `<html><body>generic</body></html>`), nil
+					t.Errorf("unexpected follow-up request to %s", req.URL.Path)
+					return htmlResponse(req, http.StatusTooManyRequests, ""), nil
 				}
 				resp := htmlResponse(req, http.StatusFound, "")
 				resp.Header.Set("Location", "https://www.amazon.com/ap/mfa")
@@ -262,9 +264,10 @@ func TestClientFetchTransactionsErrorsAndEmptyPage(t *testing.T) {
 			wantErr: ErrSignInRequired,
 		},
 		{
-			name: "redirect to /ap/cvf/",
+			name: "redirect to /ap/cvf/ stops before following",
 			roundTrip: func(req *http.Request) (*http.Response, error) {
 				if strings.HasPrefix(req.URL.Path, "/ap/cvf/") {
+					t.Errorf("unexpected follow-up request to %s", req.URL.Path)
 					return htmlResponse(req, http.StatusOK, `<html><body>generic</body></html>`), nil
 				}
 				resp := htmlResponse(req, http.StatusFound, "")
@@ -274,10 +277,11 @@ func TestClientFetchTransactionsErrorsAndEmptyPage(t *testing.T) {
 			wantErr: ErrSignInRequired,
 		},
 		{
-			name: "redirect to /errors/validateCaptcha",
+			name: "redirect to /errors/validateCaptcha stops before following",
 			roundTrip: func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/errors/validateCaptcha" {
-					return htmlResponse(req, http.StatusOK, `<html><body>generic</body></html>`), nil
+					t.Errorf("unexpected follow-up request to %s", req.URL.Path)
+					return htmlResponse(req, http.StatusForbidden, ""), nil
 				}
 				resp := htmlResponse(req, http.StatusFound, "")
 				resp.Header.Set("Location", "https://www.amazon.com/errors/validateCaptcha")
@@ -512,6 +516,33 @@ func TestDoRequestDoesNotClobberCookiesOnErrorOrAuthRedirect(t *testing.T) {
 		wantErr   error
 	}{
 		{
+			name: "200 sign-in HTML response with Set-Cookie",
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				resp := htmlResponse(req, http.StatusOK, signInPageHTML)
+				resp.Header.Add("Set-Cookie", "session-token=clobbered-200-signin; Path=/; Domain=.amazon.com")
+				return resp, nil
+			},
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name: "200 mfa HTML response with Set-Cookie",
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				resp := htmlResponse(req, http.StatusOK, mfaPageHTML)
+				resp.Header.Add("Set-Cookie", "session-token=clobbered-200-mfa; Path=/; Domain=.amazon.com")
+				return resp, nil
+			},
+			wantErr: ErrSignInRequired,
+		},
+		{
+			name: "200 captcha HTML response with Set-Cookie",
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				resp := htmlResponse(req, http.StatusOK, captchaPageHTML)
+				resp.Header.Add("Set-Cookie", "session-token=clobbered-200-captcha; Path=/; Domain=.amazon.com")
+				return resp, nil
+			},
+			wantErr: ErrBlocked,
+		},
+		{
 			name: "503 response with Set-Cookie",
 			roundTrip: func(req *http.Request) (*http.Response, error) {
 				resp := htmlResponse(req, http.StatusServiceUnavailable, captchaPageHTML)
@@ -588,6 +619,77 @@ func TestDoRequestDoesNotClobberCookiesOnErrorOrAuthRedirect(t *testing.T) {
 			}
 			t.Fatal("persisted session-token cookie missing")
 		})
+	}
+
+	t.Run("200 genuine page persists refreshed Set-Cookie", func(t *testing.T) {
+		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp := htmlResponse(req, http.StatusOK, emptyTxPageHTML)
+			resp.Header.Add("Set-Cookie", "session-token=refreshed-ok; Path=/; Domain=.amazon.com")
+			return resp, nil
+		}))
+		t.Cleanup(restore)
+
+		client, cookieFile := newTestClient(t, true)
+		if _, err := client.FetchTransactions(context.Background(), "114-9733092-9360267"); err != nil {
+			t.Fatalf("FetchTransactions() unexpected error: %v", err)
+		}
+		if got := client.CookieStore().Get("session-token"); got == nil || got.Value != "refreshed-ok" {
+			t.Fatalf("in-memory session-token = %#v, want \"refreshed-ok\"", got)
+		}
+
+		raw, err := os.ReadFile(cookieFile)
+		if err != nil {
+			t.Fatalf("ReadFile failed: %v", err)
+		}
+		var stored CookieFile
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+		for _, c := range stored.Cookies {
+			if c.Name == "session-token" && c.Value == "refreshed-ok" {
+				return
+			}
+		}
+		t.Fatal("refreshed session-token cookie was not persisted")
+	})
+}
+
+func TestDoRequestAuthRedirectDoesNotRetryEvenWithRetriesEnabled(t *testing.T) {
+	requests := 0
+	restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		resp := htmlResponse(req, http.StatusFound, "")
+		resp.Header.Set("Location", "https://www.amazon.com/ap/signin")
+		return resp, nil
+	}))
+	t.Cleanup(restore)
+
+	cookieFile := t.TempDir() + "/cookies.json"
+	store, err := NewCookieStore(cookieFile)
+	if err != nil {
+		t.Fatalf("NewCookieStore failed: %v", err)
+	}
+	addEssentialTestCookies(store)
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	client, err := NewClient(
+		WithCookieFile(cookieFile),
+		WithAutoSave(false),
+		WithRateLimit(0),
+		WithMaxRetries(3),
+	)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	_, err = client.FetchTransactions(context.Background(), "114-9733092-9360267")
+	if !errors.Is(err, ErrSignInRequired) {
+		t.Fatalf("FetchTransactions() err = %v, want ErrSignInRequired", err)
+	}
+	if requests != 1 {
+		t.Fatalf("expected 1 request (no redirect follow or retry), got %d", requests)
 	}
 }
 

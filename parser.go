@@ -21,14 +21,14 @@ func NewParser() *Parser {
 
 // ParseOrderList parses the order list page and returns order summaries
 func (p *Parser) ParseOrderList(r io.Reader) ([]*OrderSummary, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
+	doc, err := parseAndCheckAmazonPage(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %w", err)
-	}
-	if err := checkAmazonPage(doc); err != nil {
 		return nil, err
 	}
+	return p.parseOrderListDoc(doc), nil
+}
 
+func (p *Parser) parseOrderListDoc(doc *goquery.Document) []*OrderSummary {
 	var orders []*OrderSummary
 
 	// Find all order cards. The legacy no-JS page uses .js-order-card and still
@@ -44,7 +44,7 @@ func (p *Parser) ParseOrderList(r io.Reader) ([]*OrderSummary, error) {
 		}
 	})
 
-	return orders, nil
+	return orders
 }
 
 // parseOrderCard extracts order summary from an order card element
@@ -144,14 +144,14 @@ func (p *Parser) parseOrderCard(s *goquery.Selection) (*OrderSummary, error) {
 
 // ParseOrderDetails parses the order details page and returns a full order
 func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
+	doc, err := parseAndCheckAmazonPage(r)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %w", err)
-	}
-	if err := checkAmazonPage(doc); err != nil {
 		return nil, err
 	}
+	return p.parseOrderDetailsDoc(doc), nil
+}
 
+func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
 	order := &Order{}
 
 	// Extract order ID from the page
@@ -182,7 +182,7 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	p.parseShipmentItems(doc, order)
 	p.parseLegacyItems(doc, order)
 
-	return order, nil
+	return order
 }
 
 // parseOrderSummary extracts pricing info from the order summary section
@@ -585,17 +585,7 @@ func checkAmazonPage(doc *goquery.Document) error {
 	return nil
 }
 
-func checkAmazonPageReader(r io.Reader) error {
-	doc, err := goquery.NewDocumentFromReader(r)
-	if err != nil {
-		return fmt.Errorf("failed to parse HTML: %w", err)
-	}
-	return checkAmazonPage(doc)
-}
-
-// ParseTransactions parses the transactions page for an order
-// Returns all payment transactions associated with the order
-func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
+func parseAndCheckAmazonPage(r io.Reader) (*goquery.Document, error) {
 	doc, err := goquery.NewDocumentFromReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse HTML: %w", err)
@@ -603,6 +593,20 @@ func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
 	if err := checkAmazonPage(doc); err != nil {
 		return nil, err
 	}
+	return doc, nil
+}
+
+// ParseTransactions parses the transactions page for an order
+// Returns all payment transactions associated with the order
+func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
+	doc, err := parseAndCheckAmazonPage(r)
+	if err != nil {
+		return nil, err
+	}
+	return p.parseTransactionsDoc(doc), nil
+}
+
+func (p *Parser) parseTransactionsDoc(doc *goquery.Document) []*Transaction {
 
 	var transactions []*Transaction
 	var currentStatus string
@@ -688,7 +692,7 @@ func (p *Parser) ParseTransactions(r io.Reader) ([]*Transaction, error) {
 		transactions = p.parseTransactionsAlternative(doc)
 	}
 
-	return transactions, nil
+	return transactions
 }
 
 // parseTransactionsAlternative tries alternative selectors for transaction parsing

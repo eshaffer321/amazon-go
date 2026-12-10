@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/PuerkitoBio/goquery"
 )
 
 // ErrSignInRequired indicates that Amazon rejected the request due to missing
@@ -180,7 +182,12 @@ func NewClient(opts ...Option) (*Client, error) {
 	httpClient := &http.Client{
 		Timeout: defaultTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// Follow redirects but preserve cookies
+			if err := checkAmazonRedirectURL(req); err != nil {
+				return err
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
 			return nil
 		},
 	}
@@ -240,7 +247,18 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 
 		resp, err = c.httpClient.Do(req)
 		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			if isAuthOrBlockError(err) {
+				return nil, err
+			}
 			continue
+		}
+
+		if redirectErr := checkAmazonRedirectURL(resp.Request); redirectErr != nil {
+			resp.Body.Close()
+			return nil, redirectErr
 		}
 
 		// Check for rate limiting
@@ -267,11 +285,6 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("unexpected HTTP status %d: %w", resp.StatusCode, ErrBlocked)
 		}
 
-		if redirectErr := checkAmazonRedirectURL(resp.Request); redirectErr != nil {
-			resp.Body.Close()
-			return nil, redirectErr
-		}
-
 		// Success
 		break
 	}
@@ -280,17 +293,38 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("request failed after %d attempts: %w", maxRetries+1, err)
 	}
 
-	// Update cookies from response
+	return resp, nil
+}
+
+// persistResponseCookies updates the in-memory cookie store from a validated
+// response and saves to disk when autoSave is enabled.
+func (c *Client) persistResponseCookies(resp *http.Response) {
 	c.cookieStore.UpdateFromResponse(resp)
 
-	// Auto-save cookies
 	if c.autoSave {
 		if err := c.cookieStore.Save(); err != nil {
 			c.logger.Warn("failed to save cookies", "error", err)
 		}
 	}
+}
 
-	return resp, nil
+// getDocument fetches an Amazon HTML page, validates that it is neither a
+// sign-in/MFA challenge nor a robot-check/captcha page, and only then persists
+// any refreshed response cookies.
+func (c *Client) getDocument(url string) (*goquery.Document, error) {
+	resp, err := c.get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	doc, err := parseAndCheckAmazonPage(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	c.persistResponseCookies(resp)
+	return doc, nil
 }
 
 // setHeaders sets common request headers
@@ -359,14 +393,8 @@ func (c *Client) HealthCheck() error {
 		return fmt.Errorf("missing essential cookies: please import cookies from a browser session: %w", ErrSignInRequired)
 	}
 
-	// Try to fetch the orders page
-	resp, err := c.get(ordersURL)
-	if err != nil {
-		return fmt.Errorf("health check failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if err := checkAmazonPageReader(resp.Body); err != nil {
+	// Try to fetch and validate the orders page
+	if _, err := c.getDocument(ordersURL); err != nil {
 		return fmt.Errorf("health check failed: %w", err)
 	}
 

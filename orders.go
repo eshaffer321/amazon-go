@@ -198,17 +198,12 @@ func (c *Client) fetchYearOrders(year int, parser *Parser, opts FetchOptions) ([
 			"url", orderURL,
 		)
 
-		resp, err := c.get(orderURL)
+		doc, err := c.getDocument(orderURL)
 		if err != nil {
 			return allSummaries, fmt.Errorf("failed to fetch orders: %w", err)
 		}
 
-		summaries, err := parser.ParseOrderList(resp.Body)
-		resp.Body.Close()
-
-		if err != nil {
-			return allSummaries, fmt.Errorf("failed to parse order list: %w", err)
-		}
+		summaries := parser.parseOrderListDoc(doc)
 
 		// No more orders found
 		if len(summaries) == 0 {
@@ -252,16 +247,12 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 	q.Set("orderID", orderID)
 	u.RawQuery = q.Encode()
 
-	resp, err := c.get(u.String())
+	doc, err := c.getDocument(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch order details: %w", err)
 	}
-	defer resp.Body.Close()
 
-	order, err := parser.ParseOrderDetails(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse order details: %w", err)
-	}
+	order := parser.parseOrderDetailsDoc(doc)
 
 	// The printable summary page can contain other orderID links; the requested
 	// order ID is the reliable identity for this fetch.
@@ -272,15 +263,9 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 
 // GetOrderYears returns the list of years that have orders
 func (c *Client) GetOrderYears(ctx context.Context) ([]int, error) {
-	// Fetch the order list page and parse available year filters
-	resp, err := c.get(ordersURL)
-	if err != nil {
+	// Fetch and validate the order list page
+	if _, err := c.getDocument(ordersURL); err != nil {
 		return nil, fmt.Errorf("failed to fetch orders page: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if err := checkAmazonPageReader(resp.Body); err != nil {
-		return nil, fmt.Errorf("failed to validate orders page: %w", err)
 	}
 
 	// For now, return reasonable defaults
@@ -307,16 +292,12 @@ func (c *Client) FetchTransactions(ctx context.Context, orderID string) ([]*Tran
 
 	c.logger.Debug("fetching transactions", "orderID", orderID, "url", u.String())
 
-	resp, err := c.get(u.String())
+	doc, err := c.getDocument(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch transactions: %w", err)
 	}
-	defer resp.Body.Close()
 
-	transactions, err := parser.ParseTransactions(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse transactions: %w", err)
-	}
+	transactions := parser.parseTransactionsDoc(doc)
 
 	// Ensure order ID is set on all transactions
 	for _, tx := range transactions {
