@@ -774,3 +774,24 @@ func TestParseTransactionsEmptyGenuinePageReturnsNoError(t *testing.T) {
 		t.Fatalf("ParseTransactions() got %d transactions, want 0", len(transactions))
 	}
 }
+
+func TestParseOrderListDoesNotFalsePositiveOnCaptchaPhraseInProductTitle(t *testing.T) {
+	html := `<html><body>
+		<div class="js-order-card">
+			<div>Order placed November 26, 2025</div>
+			<div>Order Total $19.99</div>
+			<a href="/gp/css/summary/print.html?orderID=114-9733092-9360267">Order details</a>
+			<div class="item-box">
+				<span class="yohtmlc-product-title">Puzzle Book: Enter the Characters You See Below</span>
+			</div>
+		</div>
+	</body></html>`
+
+	orders, err := NewParser().ParseOrderList(strings.NewReader(html))
+	if err != nil {
+		t.Fatalf("ParseOrderList() unexpected error: %v", err)
+	}
+	if len(orders) != 1 || orders[0].ID != "114-9733092-9360267" {
+		t.Fatalf("ParseOrderList() got %#v, want 1 order", orders)
+	}
+}
