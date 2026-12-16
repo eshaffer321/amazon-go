@@ -93,3 +93,52 @@ func TestUnassignedAndUnknownShipments(t *testing.T) {
 		t.Fatal(o.Shipments[1].StatusText)
 	}
 }
+
+func TestMixedGridRows(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentsLeftGrid"><div data-component="purchasedItems">
+ <div class="a-fixed-left-grid"><div class="a-fixed-left-grid-inner"><a href="/dp/B000000001">First item</a></div></div>
+ <div class="a-fixed-left-grid"><a href="/dp/B000000001">Second item</a></div>
+ </div></div>
+ <div data-component="purchasedItems"><a href="/dp/B000000002">Unassigned</a></div>
+ <div data-component="shipmentsLeftGrid"><a href="/dp/B000000003">Last item</a></div>
+ </div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 4 || len(o.Shipments) != 2 || len(o.Shipments[0].Items) != 2 || o.Items[1].Name != "Second item" || o.Items[2].Name != "Unassigned" || o.Shipments[1].Items[0] != o.Items[3] {
+		t.Fatalf("got %d items in %+v", len(o.Items), o.Shipments)
+	}
+}
+
+func TestStatusCannotSupplyShippingFee(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentStatus"><h4>Out for delivery</h4></div>
+ <a href="/dp/B000000001">First item</a><div data-component="unitPrice"><span class="a-price">$12</span></div>
+ </div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ShippingFees != 0 {
+		t.Fatalf("got spurious shipping fee %v", o.ShippingFees)
+	}
+}
+
+func TestSingleGridKeepsUnassignedLineSeparate(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentsLeftGrid">
+ <div data-component="shipmentStatus"><h4>Delivered</h4></div>
+ <div data-component="purchasedItems"><a href="/dp/B000000001">Delivered item</a></div>
+ </div>
+ <div data-component="purchasedItems"><a href="/dp/B000000002">Unassigned item</a></div>
+ </div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 || len(o.Shipments) != 1 || len(o.Shipments[0].Items) != 1 || o.Shipments[0].Items[0] != o.Items[0] {
+		t.Fatalf("unexpected groups: %+v", o)
+	}
+}

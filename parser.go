@@ -223,20 +223,24 @@ func (p *Parser) parseOrderSummary(doc *goquery.Document, order *Order) {
 // parseLegacyOrderSummary extracts totals from Amazon's printable order
 // summary page (/gp/css/summary/print.html).
 func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
-	text := normalizedText(doc.Selection)
-
+	// A shipment heading can supply a spurious first date or match the
+	// "Delivery" fee label immediately before a product price.
+	summary := doc.Selection
+	if doc.Find(shipmentStatusSelector).Length() > 0 {
+		summary = summary.Clone()
+		summary.Find(shipmentStatusSelector).Remove()
+	}
+	text := normalizedText(summary)
 	if order.ID == "" {
 		order.ID = extractOrderIDFromText(text)
 	}
 	if order.Date.IsZero() {
 		dateText := normalizedText(doc.Find("[data-component='orderDate']").First())
-		if dateText == "" {
-			// A delivery heading can precede the order date, or be the only date.
-			summary := doc.Selection.Clone()
-			summary.Find(shipmentStatusSelector).Remove()
-			dateText = findDateText(normalizedText(summary))
+		date, err := parseAmazonDate(dateText)
+		if err != nil {
+			date, err = parseAmazonDate(findDateText(text))
 		}
-		if date, err := parseAmazonDate(dateText); err == nil {
+		if err == nil {
 			order.Date = date
 		}
 	}

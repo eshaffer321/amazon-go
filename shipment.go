@@ -15,30 +15,38 @@ const (
 	purchasedSelector      = "[data-component='purchasedItems']"
 )
 
+// outermost returns matching containers in document order without visiting
+// both a wrapper and its nested content as separate lines or shipments.
+func outermost(root *goquery.Selection, selector string) *goquery.Selection {
+	return root.Find(selector).FilterFunction(func(_ int, node *goquery.Selection) bool {
+		return node.ParentsFiltered(selector).Length() == 0
+	})
+}
+
 func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
-	// Some pages wrap several shipment grids in one container. Older pages
-	// put the image in the left grid and its title and price alongside it.
 	reference := time.Now().UTC().Truncate(24 * time.Hour)
-	const groups = shipmentsSelector + ", " + leftGridSelector + ", " + purchasedSelector
-	doc.Find(groups).Each(func(_ int, group *goquery.Selection) {
-		if group.ParentsFiltered(groups).Length() > 0 {
-			return
+	const parts = leftGridSelector + ", " + purchasedSelector
+	outermost(doc.Selection, shipmentsSelector+", "+parts).Each(func(_ int, group *goquery.Selection) {
+		// A single grid may have image and title in sibling panels. Multiple
+		// shipment grids must stay independent, including any unassigned rows.
+		sections := group
+		if group.Is(shipmentsSelector) {
+			children := outermost(group, parts)
+			if children.Length() > 1 && children.Is(leftGridSelector) {
+				sections = children
+			}
 		}
-		if group.Is(purchasedSelector) {
-			order.Items = append(order.Items, purchasedLines(group)...)
-			return
-		}
-		grids := group.Find(leftGridSelector)
-		if grids.Length() <= 1 {
-			grids = group
-		}
-		grids.Each(func(_ int, grid *goquery.Selection) {
-			shipment := Shipment{}
-			status := grid.Find(shipmentStatusSelector).First()
+		sections.Each(func(_ int, section *goquery.Selection) {
+			if section.Is(purchasedSelector) {
+				order.Items = append(order.Items, purchasedLines(section)...)
+				return
+			}
+			var shipment Shipment
+			status := section.Find(shipmentStatusSelector).First()
 			shipment.readStatus(status, order.Date, reference)
-			rows := grid.Find(purchasedSelector)
+			rows := section.Find(purchasedSelector)
 			if rows.Length() == 0 {
-				rows = grid
+				rows = section
 			}
 			rows.Each(func(_ int, row *goquery.Selection) {
 				shipment.Items = append(shipment.Items, purchasedLines(row)...)
@@ -52,10 +60,7 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
 }
 
 func purchasedLines(section *goquery.Selection) []*OrderItem {
-	rows := section.Find(".a-fixed-left-grid-inner")
-	if rows.Length() == 0 {
-		rows = section.Find(".a-fixed-left-grid")
-	}
+	rows := outermost(section, ".a-fixed-left-grid, .a-fixed-left-grid-inner")
 	if rows.Length() == 0 {
 		rows = section
 	}
@@ -109,7 +114,7 @@ var (
 )
 
 func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time.Time) {
-	heading := status.Find("h1,h2,h3,h4,h5,h6").First()
+	heading := status.Find("h1,h2,h3,h4,h5,h6")
 	if heading.Length() == 0 {
 		heading = status
 	}
@@ -144,7 +149,7 @@ func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time
 func headingText(heading *goquery.Selection) string {
 	var parts []string
 	heading.Contents().Each(func(_ int, child *goquery.Selection) {
-		if child.Length() > 0 && child.Contents().Length() > 0 {
+		if child.Contents().Length() > 0 {
 			parts = append(parts, headingText(child))
 		} else {
 			parts = append(parts, child.Text())

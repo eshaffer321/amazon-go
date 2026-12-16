@@ -89,3 +89,16 @@ func TestDeliveryOnlyDateStaysOffOrder(t *testing.T) {
 		t.Fatalf("unexpected dates: %+v", o)
 	}
 }
+
+func TestRevisedHeading(t *testing.T) {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader("<div><h4><s>Arriving today</s></h4><h4>Now arriving tomorrow</h4><p>Delivery instructions</p></div>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Shipment
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	s.readStatus(doc.Find("div"), time.Time{}, ref)
+	if s.StatusText != "Arriving today Now arriving tomorrow" || s.Status != ShipmentExpected || s.EstimatedStart == nil || !s.EstimatedStart.Equal(ref.AddDate(0, 0, 1)) {
+		t.Fatalf("revised heading: %+v", s)
+	}
+}
