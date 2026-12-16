@@ -1,7 +1,9 @@
 package amazon
 
 import (
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 )
@@ -16,6 +18,7 @@ const (
 func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
 	// Some pages wrap several shipment grids in one container. Older pages
 	// put the image in the left grid and its title and price alongside it.
+	reference := time.Now().UTC().Truncate(24 * time.Hour)
 	const groups = shipmentsSelector + ", " + leftGridSelector + ", " + purchasedSelector
 	doc.Find(groups).Each(func(_ int, group *goquery.Selection) {
 		if group.ParentsFiltered(groups).Length() > 0 {
@@ -32,7 +35,7 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
 		grids.Each(func(_ int, grid *goquery.Selection) {
 			shipment := Shipment{}
 			status := grid.Find(shipmentStatusSelector).First()
-			shipment.readStatus(status)
+			shipment.readStatus(status, order.Date, reference)
 			rows := grid.Find(purchasedSelector)
 			if rows.Length() == 0 {
 				rows = grid
@@ -99,22 +102,41 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 	return items
 }
 
-func (s *Shipment) readStatus(status *goquery.Selection) {
+var (
+	statusPrefix     = regexp.MustCompile(`(?i)^(now arriving|arriving|out for delivery|shipped|delivered)\b`)
+	previousEstimate = regexp.MustCompile(`(?i)\b(previously|previous|originally|original|was)\b`)
+	revisedEstimate  = regexp.MustCompile(`(?i)\bnow arriving\b`)
+)
+
+func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time.Time) {
 	heading := status.Find("h1,h2,h3,h4,h5,h6").First()
 	if heading.Length() == 0 {
 		heading = status
 	}
 	s.StatusText = headingText(heading)
-	text := strings.ToLower(s.StatusText)
-	switch {
-	case strings.HasPrefix(text, "delivered"):
+	current := heading.Clone()
+	current.Find("s,del,strike,.a-text-strike,.a-text-strikethrough,[style*='line-through']").Remove()
+	text := headingText(current)
+	if revised := revisedEstimate.FindStringIndex(text); revised != nil {
+		text = text[revised[0]:]
+	}
+	if old := previousEstimate.FindStringIndex(text); old != nil {
+		text = strings.TrimSpace(text[:old[0]])
+	}
+	prefix := statusPrefix.FindString(text)
+	date := strings.TrimSpace(strings.TrimPrefix(text, prefix))
+	switch strings.ToLower(prefix) {
+	case "delivered":
 		s.Status = ShipmentDelivered
-	case strings.HasPrefix(text, "out for delivery"):
+		s.DeliveredOn = deliveryDay(date, ordered, reference)
+	case "out for delivery":
 		s.Status = ShipmentOutForDelivery
-	case strings.HasPrefix(text, "shipped"):
+		s.EstimatedStart, s.EstimatedEnd = estimatedDays(date, reference)
+	case "shipped":
 		s.Status = ShipmentShipped
-	case strings.HasPrefix(text, "arriving"), strings.HasPrefix(text, "now arriving"):
+	case "arriving", "now arriving":
 		s.Status = ShipmentExpected
+		s.EstimatedStart, s.EstimatedEnd = estimatedDays(date, reference)
 	}
 }
 

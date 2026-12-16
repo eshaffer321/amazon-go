@@ -1,0 +1,91 @@
+package amazon
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+)
+
+func TestShipmentDates(t *testing.T) {
+	reference := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	ordered := reference.AddDate(0, 0, -10)
+	for _, tc := range []struct {
+		heading            string
+		status             ShipmentStatus
+		start, end, actual string
+	}{
+		{"Now arriving tomorrow <s>December 28, 2026</s>", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Now arriving tomorrow Previously expected December 28, 2026", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Previously expected December 28, 2026 Now arriving tomorrow", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Now arriving later <del>December 28, 2026</del>", ShipmentExpected, "", "", ""},
+		{"Arriving December 31 – January 2, 2027", ShipmentExpected, "2026-12-31", "2027-01-02", ""},
+		{"Arriving Jan 2, 2027 - Jan 1, 2027", ShipmentExpected, "", "", ""},
+		{"Arriving December 31", ShipmentExpected, "", "", ""},
+		{"Arriving December 28, 2026", ShipmentExpected, "2026-12-28", "2026-12-28", ""},
+		{"Out for delivery today", ShipmentOutForDelivery, "2026-12-30", "2026-12-30", ""},
+		{"Shipped December 20, 2026", ShipmentShipped, "", "", ""},
+		{"Delivered December 24", ShipmentDelivered, "", "", "2026-12-24"},
+		{"Delivered yesterday", ShipmentDelivered, "", "", "2026-12-29"},
+		{"Delivered December 19", ShipmentDelivered, "", "", ""},
+		{"Delivered December 31", ShipmentDelivered, "", "", ""},
+		{"Delivered December 30", ShipmentDelivered, "", "", "2026-12-30"},
+		{"Delivered December 20", ShipmentDelivered, "", "", "2026-12-20"},
+		{"Delivered February 30, 2026", ShipmentDelivered, "", "", ""},
+		{"Not delivered", ShipmentUnknown, "", "", ""},
+	} {
+		t.Run(tc.heading, func(t *testing.T) {
+			doc, err := goquery.NewDocumentFromReader(strings.NewReader("<div><h4>" + tc.heading + "</h4><p>Unrelated note</p></div>"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s Shipment
+			s.readStatus(doc.Find("div"), ordered, reference)
+			if s.Status != tc.status || s.StatusText != doc.Find("h4").Text() {
+				t.Fatalf("unexpected status: %+v", s)
+			}
+			check := func(label string, got *time.Time, want string) {
+				t.Helper()
+				if want == "" && got == nil {
+					return
+				}
+				if got == nil || got.Location() != time.UTC || got.Format(time.RFC3339) != want+"T00:00:00Z" {
+					t.Errorf("%s: got %v, want %q", label, got, want)
+				}
+			}
+			check("start", s.EstimatedStart, tc.start)
+			check("end", s.EstimatedEnd, tc.end)
+			check("actual", s.DeliveredOn, tc.actual)
+		})
+	}
+}
+
+func TestYearlessDeliveryRequiresUniqueDay(t *testing.T) {
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	for _, placed := range []time.Time{{}, ref.AddDate(-2, 0, 0)} {
+		doc, err := goquery.NewDocumentFromReader(strings.NewReader("<h4>Delivered December 24</h4>"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s Shipment
+		s.readStatus(doc.Selection, placed, ref)
+		if s.StatusText != "Delivered December 24" || s.DeliveredOn != nil || s.Status != ShipmentDelivered {
+			t.Fatalf("unexpected year inference: %+v", s)
+		}
+	}
+	leap := deliveryDay("Feb 29", ref.AddDate(-3, 0, 0), ref)
+	if leap == nil || leap.Format(time.DateOnly) != "2024-02-29" {
+		t.Fatalf("leap day: %v", leap)
+	}
+}
+
+func TestDeliveryOnlyDateStaysOffOrder(t *testing.T) {
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(`<div data-component="shipments"><div data-component="shipmentStatus">Delivered December 24, 2026</div></div>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.Date.IsZero() || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil {
+		t.Fatalf("unexpected dates: %+v", o)
+	}
+}
