@@ -16,6 +16,7 @@ func TestShipmentDates(t *testing.T) {
 		status             ShipmentStatus
 		start, end, actual string
 	}{
+		{"Now arriving today 1 PM - 5 PM", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
 		{"Now arriving today 1:30 PM - 5:30 PM", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
 		{"Now arriving tomorrow 9:00 am – 11:00 am", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
 		{"Now arriving today 9:00 AM - tomorrow 1:00 PM", ShipmentExpected, "", "", ""},
@@ -103,5 +104,49 @@ func TestRevisedHeading(t *testing.T) {
 	s.readStatus(doc.Find("div"), time.Time{}, ref)
 	if s.StatusText != "Arriving today Now arriving tomorrow" || s.Status != ShipmentExpected || s.EstimatedStart == nil || !s.EstimatedStart.Equal(ref.AddDate(0, 0, 1)) {
 		t.Fatalf("revised heading: %+v", s)
+	}
+}
+
+func TestStruckHeading(t *testing.T) {
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(`<div data-component="shipments"><div data-component="shipmentStatus"><s><h4>Arriving December 24, 2026</h4></s></div></div>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 {
+		t.Fatalf("got %d shipments", len(o.Shipments))
+	}
+	s := o.Shipments[0]
+	if s.StatusText != "Arriving December 24, 2026" || s.Status != ShipmentUnknown || s.EstimatedStart != nil || s.EstimatedEnd != nil {
+		t.Fatalf("superseded heading: %+v", s)
+	}
+}
+
+func TestUnrelatedDateCannotAnchorDelivery(t *testing.T) {
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	const html = `<div>Return deadline December 20, 2026</div><div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`
+	doc, err := parseAndCheckAmazonPage(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := NewParser().parseOrderDetailsDoc(doc, ref)
+	if len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn != nil {
+		t.Fatal("inferred delivery year from unrelated date")
+	}
+}
+
+func TestExplicitPlacementAnchorsDelivery(t *testing.T) {
+	for _, placement := range []string{
+		`<div data-component="orderDate">December 20, 2026</div>`,
+		`<div>Order placed December 20, 2026</div>`,
+	} {
+		doc, err := parseAndCheckAmazonPage(strings.NewReader(`<div>Return deadline January 15, 2027</div> ` + placement + `
+        <div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := NewParser().parseOrderDetailsDoc(doc, time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC))
+		if o.Date.Format(time.DateOnly) != "2026-12-20" || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil || o.Shipments[0].DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
+			t.Fatalf("unexpected placement or delivery: %+v", o)
+		}
 	}
 }

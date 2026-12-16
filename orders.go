@@ -252,7 +252,7 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 		return nil, fmt.Errorf("failed to fetch order details: %w", err)
 	}
 
-	order := parser.parseOrderDetailsDoc(doc)
+	order := parser.parseOrderDetailsDoc(doc, time.Now())
 
 	// The printable summary page can contain other orderID links; the requested
 	// order ID is the reliable identity for this fetch.

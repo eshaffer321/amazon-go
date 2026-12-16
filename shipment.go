@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
+	"golang.org/x/net/html"
 )
 
 const (
@@ -19,12 +20,12 @@ const (
 // both a wrapper and its nested content as separate lines or shipments.
 func outermost(root *goquery.Selection, selector string) *goquery.Selection {
 	return root.Find(selector).FilterFunction(func(_ int, node *goquery.Selection) bool {
-		return node.ParentsFiltered(selector).Length() == 0
+		return node.ParentsUntilSelection(root).Filter(selector).Length() == 0
 	})
 }
 
-func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
-	reference := time.Now().UTC().Truncate(24 * time.Hour)
+func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order, placed, reference time.Time) {
+	reference = reference.UTC().Truncate(24 * time.Hour)
 	const parts = leftGridSelector + ", " + purchasedSelector
 	outermost(doc.Selection, shipmentsSelector+", "+parts).Each(func(_ int, group *goquery.Selection) {
 		// A single grid may have image and title in sibling panels. Multiple
@@ -43,14 +44,8 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
 			}
 			var shipment Shipment
 			status := section.Find(shipmentStatusSelector).First()
-			shipment.readStatus(status, order.Date, reference)
-			rows := section.Find(purchasedSelector)
-			if rows.Length() == 0 {
-				rows = section
-			}
-			rows.Each(func(_ int, row *goquery.Selection) {
-				shipment.Items = append(shipment.Items, purchasedLines(row)...)
-			})
+			shipment.readStatus(status, placed, reference)
+			shipment.Items = purchasedLines(section)
 			if len(shipment.Items) > 0 || status.Length() > 0 {
 				order.Shipments = append(order.Shipments, shipment)
 				order.Items = append(order.Items, shipment.Items...)
@@ -60,51 +55,74 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
 }
 
 func purchasedLines(section *goquery.Selection) []*OrderItem {
-	rows := outermost(section, ".a-fixed-left-grid, .a-fixed-left-grid-inner")
-	if rows.Length() == 0 {
-		rows = section
+	// Walk all product links in order. A partially recognized layout can
+	// contain both grid rows and standalone lines in the same shipment.
+	const grids = ".a-fixed-left-grid, .a-fixed-left-grid-inner"
+	type lineGroup struct {
+		row    *goquery.Selection
+		byASIN map[string]*OrderItem
 	}
-
+	groups := make(map[*html.Node]*lineGroup)
 	var items []*OrderItem
-	rows.Each(func(_ int, row *goquery.Selection) {
-		// Image and title links can both point at the same purchased line.
-		byASIN := make(map[string]*OrderItem)
-		row.Find("a[href*='/dp/'], a[href*='asin=']").Each(func(_ int, link *goquery.Selection) {
-			asin := extractASINFromURL(link.AttrOr("href", ""))
-			if asin == "" {
-				return
-			}
-			item := byASIN[asin]
-			if item == nil {
-				item = &OrderItem{ASIN: asin, Quantity: 1}
-				byASIN[asin] = item
-				items = append(items, item)
-			}
-			if name := normalizedText(link); name != "" {
-				item.Name = name
-			}
-		})
-		// Only use metadata that belongs unambiguously to this line.
-		if len(byASIN) != 1 {
+	section.Find("a[href*='/dp/'], a[href*='asin=']").Each(func(_ int, link *goquery.Selection) {
+		asin := extractASINFromURL(link.AttrOr("href", ""))
+		if asin == "" {
 			return
 		}
-		item := items[len(items)-1]
-		price := row.Find("[data-component='unitPrice']").First()
-		value := price.Find(".a-offscreen").First().Text()
-		if value == "" {
-			value = price.Find(".a-price").Text()
+		container := link.ParentsUntilSelection(section).Filter(purchasedSelector).First()
+		if container.Length() == 0 {
+			container = section
 		}
-		item.UnitPrice = parsePrice(value)
-		qty := parseQuantity(row.Find("[data-component='quantity']").First().Text())
-		if qty == 0 {
-			qty = parseQuantity(row.Find(".od-item-view-qty").First().Text())
+		row := link.ParentsUntilSelection(container).Filter(grids).Last()
+		if row.Length() == 0 {
+			row = container
 		}
-		if qty > 0 {
-			item.Quantity = qty
+		key := row.Get(0)
+		group := groups[key]
+		if group == nil {
+			group = &lineGroup{row: row, byASIN: make(map[string]*OrderItem)}
+			groups[key] = group
 		}
-		item.Price = item.UnitPrice * item.Quantity
+		item := group.byASIN[asin]
+		if item == nil {
+			item = &OrderItem{ASIN: asin, Quantity: 1}
+			group.byASIN[asin] = item
+			items = append(items, item)
+		}
+		if name := normalizedText(link); name != "" {
+			item.Name = name
+		}
 	})
+	for _, group := range groups {
+		// Unwrapped links must never inherit a neighboring row's price.
+		if len(group.byASIN) != 1 {
+			continue
+		}
+		if !group.row.Is(grids) && group.row.Find(grids+", "+purchasedSelector).Length() > 0 {
+			continue
+		}
+		for _, item := range group.byASIN {
+			readLinePrice(group.row, item)
+		}
+	}
 	return items
+}
+
+func readLinePrice(row *goquery.Selection, item *OrderItem) {
+	price := row.Find("[data-component='unitPrice']").First()
+	value := price.Find(".a-offscreen").First().Text()
+	if value == "" {
+		value = price.Find(".a-price").Text()
+	}
+	item.UnitPrice = parsePrice(value)
+	qty := parseQuantity(row.Find("[data-component='quantity']").First().Text())
+	if qty == 0 {
+		qty = parseQuantity(row.Find(".od-item-view-qty").First().Text())
+	}
+	if qty > 0 {
+		item.Quantity = qty
+	}
+	item.Price = item.UnitPrice * item.Quantity
 }
 
 var (
@@ -119,8 +137,16 @@ func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time
 		heading = status
 	}
 	s.StatusText = headingText(heading)
-	current := heading.Clone()
-	current.Find("s,del,strike,.a-text-strike,.a-text-strikethrough,[style*='line-through']").Remove()
+	// A wholly struck heading is historical only. Keep its original
+	// wording but derive neither a current status nor dates from it.
+	const struck = "s,del,strike,.a-text-strike,.a-text-strikethrough,[style*='line-through']"
+	if status.Is(struck) {
+		return
+	}
+	current := heading.FilterFunction(func(_ int, node *goquery.Selection) bool {
+		return !node.Is(struck) && !node.ParentsUntilSelection(status).Is(struck)
+	}).Clone()
+	current.Find(struck).Remove()
 	text := headingText(current)
 	if revised := revisedEstimate.FindStringIndex(text); revised != nil {
 		text = text[revised[0]:]

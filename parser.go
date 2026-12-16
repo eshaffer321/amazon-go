@@ -148,10 +148,10 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.parseOrderDetailsDoc(doc), nil
+	return p.parseOrderDetailsDoc(doc, time.Now()), nil
 }
 
-func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
+func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, reference time.Time) *Order {
 	order := &Order{}
 
 	// Extract order ID from the page
@@ -176,10 +176,10 @@ func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
 
 	// Parse order summary section for pricing
 	p.parseOrderSummary(doc, order)
-	p.parseLegacyOrderSummary(doc, order)
+	placed := p.parseLegacyOrderSummary(doc, order)
 
 	// Parse items from shipments
-	p.parseShipmentItems(doc, order)
+	p.parseShipmentItems(doc, order, placed, reference)
 	p.parseLegacyItems(doc, order)
 
 	return order
@@ -221,8 +221,9 @@ func (p *Parser) parseOrderSummary(doc *goquery.Document, order *Order) {
 }
 
 // parseLegacyOrderSummary extracts totals from Amazon's printable order
-// summary page (/gp/css/summary/print.html).
-func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
+// summary page (/gp/css/summary/print.html). It returns the placement date
+// only when the page labels it as such.
+func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) time.Time {
 	// A shipment heading can supply a spurious first date or match the
 	// "Delivery" fee label immediately before a product price.
 	summary := doc.Selection
@@ -234,15 +235,21 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
 	if order.ID == "" {
 		order.ID = extractOrderIDFromText(text)
 	}
+	// Only a placement label or component can anchor a yearless delivery.
+	// Keep the legacy first-date fallback solely for Order.Date.
+	placed, err := parseAmazonDate(normalizedText(doc.Find("[data-component='orderDate']").First()))
+	if err != nil {
+		label := regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
+		if at := label.FindStringIndex(text); at != nil {
+			rest := text[at[1]:]
+			if dateText := findDateText(rest); dateText != "" && strings.HasPrefix(rest, dateText) {
+				placed, _ = parseAmazonDate(dateText)
+			}
+		}
+	}
+	order.Date = placed
 	if order.Date.IsZero() {
-		dateText := normalizedText(doc.Find("[data-component='orderDate']").First())
-		date, err := parseAmazonDate(dateText)
-		if err != nil {
-			date, err = parseAmazonDate(findDateText(text))
-		}
-		if err == nil {
-			order.Date = date
-		}
+		order.Date, _ = parseAmazonDate(findDateText(text))
 	}
 	if order.Subtotal == 0 {
 		order.Subtotal = parseLabeledPrice(text, `(?i)(Item\(s\)\s+Subtotal|Items?\s+Subtotal|Subtotal)`)
@@ -256,6 +263,7 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
 	if order.Total == 0 {
 		order.Total = parseLabeledPrice(text, `(?i)(Grand\s+Total|Order\s+Total)`)
 	}
+	return placed
 }
 
 func (p *Parser) parseLegacyItems(doc *goquery.Document, order *Order) {

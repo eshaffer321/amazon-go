@@ -57,7 +57,7 @@ func deliveryDay(text string, ordered, reference time.Time) *time.Time {
 	return match
 }
 
-const clockTime = `(?:0?[1-9]|1[0-2]):[0-5][0-9] ?[AP]M`
+const clockTime = `(?:0?[1-9]|1[0-2])(?::[0-5][0-9])? ?[AP]M`
 
 var deliveryWindow = regexp.MustCompile(`(?i) ` + clockTime + ` *[-–—] *` + clockTime + `$`)
 var rangeSeparator = regexp.MustCompile(`\s+[-–—]\s+|[–—]`)

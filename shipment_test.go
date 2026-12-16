@@ -142,3 +142,33 @@ func TestSingleGridKeepsUnassignedLineSeparate(t *testing.T) {
 		t.Fatalf("unexpected groups: %+v", o)
 	}
 }
+
+func TestPartialPurchasedLayout(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="purchasedItems">
+ <div class="a-fixed-left-grid"><a href="/dp/B000000001">First item</a></div>
+ <div data-component="itemTitle"><a href="/dp/B000000002">Second item</a></div>
+ </div>
+ <a href="/dp/B000000003">Third item</a>
+ </div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 3 || o.Items[1].Name != "Second item" || o.Items[2].Name != "Third item" {
+		t.Fatalf("got %d items, want 3", len(o.Items))
+	}
+}
+
+func TestPurchasedRowsWithinPageGrid(t *testing.T) {
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(`<div class="a-fixed-left-grid"><div data-component="shipments"><div data-component="purchasedItems">
+ <div class="a-fixed-left-grid"><a href="/dp/B000000001">First line</a></div>
+ <div class="a-fixed-left-grid"><a href="/dp/B000000001">Second line</a></div>
+ </div></div></div>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 {
+		t.Fatalf("got %d items, want 2", len(o.Items))
+	}
+}
