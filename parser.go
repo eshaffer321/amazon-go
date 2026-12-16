@@ -229,10 +229,15 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
 		order.ID = extractOrderIDFromText(text)
 	}
 	if order.Date.IsZero() {
-		if dateText := findDateText(text); dateText != "" {
-			if date, err := parseAmazonDate(dateText); err == nil {
-				order.Date = date
-			}
+		dateText := normalizedText(doc.Find("[data-component='orderDate']").First())
+		if dateText == "" {
+			// A delivery heading can precede the order date, or be the only date.
+			summary := doc.Selection.Clone()
+			summary.Find(shipmentStatusSelector).Remove()
+			dateText = findDateText(normalizedText(summary))
+		}
+		if date, err := parseAmazonDate(dateText); err == nil {
+			order.Date = date
 		}
 	}
 	if order.Subtotal == 0 {
@@ -277,99 +282,6 @@ func (p *Parser) parseLegacyItems(doc *goquery.Document, order *Order) {
 			Quantity: 1,
 		})
 	})
-}
-
-// parseShipmentItems extracts items from shipment sections
-func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
-	// Build a map of ASIN to item name by finding all title links first
-	asinToName := make(map[string]string)
-	doc.Find("a[href*='/dp/']").Each(func(i int, link *goquery.Selection) {
-		href, exists := link.Attr("href")
-		if !exists {
-			return
-		}
-		asin := extractASINFromURL(href)
-		if asin == "" {
-			return
-		}
-		// Only use links with actual text (title links, not image links)
-		text := strings.TrimSpace(link.Text())
-		if text != "" && len(text) > 5 {
-			asinToName[asin] = text
-		}
-	})
-
-	// Find items in shipment sections
-	seenASINs := make(map[string]bool)
-	doc.Find("[data-component='shipments'], [data-component='shipmentsLeftGrid']").Each(func(i int, shipment *goquery.Selection) {
-		// Each item is usually in a row with an image and title
-		shipment.Find("a[href*='/dp/']").Each(func(j int, link *goquery.Selection) {
-			href, exists := link.Attr("href")
-			if !exists {
-				return
-			}
-
-			asin := extractASINFromURL(href)
-			if asin == "" || seenASINs[asin] {
-				return
-			}
-			seenASINs[asin] = true
-
-			item := &OrderItem{
-				ASIN: asin,
-				Name: asinToName[asin],
-			}
-
-			order.Items = append(order.Items, item)
-		})
-	})
-
-	// Parse prices for items
-	doc.Find("[data-component='unitPrice']").Each(func(i int, priceDiv *goquery.Selection) {
-		priceText := priceDiv.Find(".a-offscreen").First().Text()
-		if priceText == "" {
-			priceText = priceDiv.Find(".a-price").Text()
-		}
-		price := parsePrice(priceText)
-
-		// Associate price with item by index
-		if i < len(order.Items) {
-			order.Items[i].UnitPrice = price
-			order.Items[i].Price = price
-			if order.Items[i].Quantity == 0 {
-				order.Items[i].Quantity = 1
-			}
-		}
-	})
-
-	// Parse quantities
-	doc.Find(".od-item-view-qty").Each(func(i int, qtyDiv *goquery.Selection) {
-		qtyText := strings.TrimSpace(qtyDiv.Text())
-		qty := parseQuantity(qtyText)
-		if qty > 0 && i < len(order.Items) {
-			order.Items[i].Quantity = qty
-			if order.Items[i].UnitPrice > 0 {
-				order.Items[i].Price = order.Items[i].UnitPrice * qty
-			}
-		}
-	})
-	doc.Find("[data-component='quantity']").Each(func(i int, qtyDiv *goquery.Selection) {
-		qtyText := strings.TrimSpace(qtyDiv.Text())
-		qty := parseQuantity(qtyText)
-		if qty > 0 && i < len(order.Items) {
-			order.Items[i].Quantity = qty
-			// Update line total
-			order.Items[i].Price = order.Items[i].UnitPrice * qty
-		}
-	})
-
-	// Set default quantity of 1 for items without explicit quantity
-	for _, item := range order.Items {
-		if item.Quantity == 0 {
-			item.Quantity = 1
-			item.Price = item.UnitPrice
-		}
-	}
 }
 
 // Helper functions
