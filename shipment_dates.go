@@ -57,9 +57,15 @@ func deliveryDay(text string, ordered, reference time.Time) *time.Time {
 	return match
 }
 
+const clockTime = `(?:0?[1-9]|1[0-2]):[0-5][0-9] ?[AP]M`
+
+var deliveryWindow = regexp.MustCompile(`(?i) ` + clockTime + ` *[-–—] *` + clockTime + `$`)
 var rangeSeparator = regexp.MustCompile(`\s+[-–—]\s+|[–—]`)
 
 func estimatedDays(text string, reference time.Time) (*time.Time, *time.Time) {
+	// A trailing time window describes a single day. Preserve it in
+	// StatusText, but keep its dash out of the calendar range parser.
+	text = deliveryWindow.ReplaceAllString(text, "")
 	parts := rangeSeparator.Split(text, 2)
 	if len(parts) == 1 {
 		day := shipmentDay(text, reference)

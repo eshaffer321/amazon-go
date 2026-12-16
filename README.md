@@ -188,7 +188,9 @@ Delivery status alone cannot establish whether a payment was collected.
 
 `StatusText` preserves the heading, including superseded estimates. Only a
 current estimate populates the inclusive bounds. For a single date both
-bounds are equal. Only a delivered heading can populate `DeliveredOn`.
+bounds are equal. A trailing delivery time window stays in the heading
+text and leaves the calendar day unchanged. Only a delivered heading can
+populate `DeliveredOn`.
 Dates are calendar days at midnight UTC. Today, tomorrow and yesterday use
 the UTC day when parsing, which may differ from the day the page was saved.
 An explicit end year can anchor a range such as December 31 – January 2,

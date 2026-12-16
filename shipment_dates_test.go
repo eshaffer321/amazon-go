@@ -16,6 +16,9 @@ func TestShipmentDates(t *testing.T) {
 		status             ShipmentStatus
 		start, end, actual string
 	}{
+		{"Now arriving today 1:30 PM - 5:30 PM", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
+		{"Now arriving tomorrow 9:00 am – 11:00 am", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Now arriving today 9:00 AM - tomorrow 1:00 PM", ShipmentExpected, "", "", ""},
 		{"Now arriving tomorrow <s>December 28, 2026</s>", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
 		{"Now arriving tomorrow Previously expected December 28, 2026", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
 		{"Previously expected December 28, 2026 Now arriving tomorrow", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
