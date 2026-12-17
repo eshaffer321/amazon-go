@@ -200,6 +200,9 @@ func TestItemConnectionsButtonDoesNotOverwriteTitle(t *testing.T) {
 	if item.Name != "Winter Hat Set" || item.ASIN != "B09XV8WDY6" || item.Price != 14.99 {
 		t.Fatalf("unexpected item: %+v", item)
 	}
+	if o.Shipments[0].Status != ShipmentDelivered || o.Shipments[0].StatusText != "Delivered December 24, 2026" {
+		t.Fatalf("unexpected shipment: %+v", o.Shipments[0])
+	}
 }
 
 func TestShipmentBoxesWithoutLeftGridStaySeparate(t *testing.T) {
@@ -323,17 +326,17 @@ func TestLegacySummaryParsesSplitCurrencySpans(t *testing.T) {
 	const html = `<html><body>
  <div>Order #114-9733092-9360267</div>
  <div>Order placed December 20, 2026</div>
- <div>Item(s) Subtotal: <span>$</span><span>32.00</span></div>
+ <div>Item(s) Subtotal: <span>$</span><span>32</span><span>.</span><span>99</span></div>
  <div>Shipping &amp; Handling: <span>$</span><span>1.00</span></div>
  <div>Estimated tax: <span>$</span><span>2.00</span></div>
- <div>Grand Total: <span>$</span><span>35.00</span></div>
+ <div>Grand Total: <span>$</span><span>35</span><span>.</span><span>99</span></div>
  <a href="/dp/B000000001">Widget Item</a>
 </body></html>`
 	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Subtotal != 32 || o.ShippingFees != 1 || o.Tax != 2 || o.Total != 35 {
+	if o.Subtotal != 32.99 || o.ShippingFees != 1 || o.Tax != 2 || o.Total != 35.99 {
 		t.Fatalf("unexpected totals from split currency spans: %+v", o)
 	}
 }
@@ -398,5 +401,76 @@ func TestEnclosingPurchasedItemsWrapperDoesNotDuplicateBoxItems(t *testing.T) {
 	}
 	if o.Shipments[0].Items[0] != o.Items[0] || o.Shipments[1].Items[0] != o.Items[1] {
 		t.Fatalf("unexpected shipment item pointers: %+v", o.Shipments)
+	}
+}
+
+func TestNonGridRowsWithImagesKeepIdentityAndPricesSeparate(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="purchasedItems">
+ <div class="item-row">
+  <div data-component="itemImage"><a href="/dp/B000000001"><img alt="First"></a></div>
+  <div data-component="itemTitle"><a href="/dp/B000000001">First copy</a></div>
+  <div data-component="unitPrice"><span class="a-offscreen">$10.00</span></div>
+ </div>
+ <div class="item-row">
+  <div data-component="itemImage"><a href="/dp/B000000001"><img alt="Second"></a></div>
+  <div data-component="itemTitle"><a href="/dp/B000000001">Second copy</a></div>
+  <div data-component="unitPrice"><span class="a-offscreen">$12.00</span></div>
+ </div>
+</div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 {
+		t.Fatalf("got %d items, want 2", len(o.Items))
+	}
+	if o.Items[0] == o.Items[1] || o.Items[0].Name != "First copy" || o.Items[0].Price != 10 || o.Items[1].Name != "Second copy" || o.Items[1].Price != 12 {
+		t.Fatalf("unexpected non-grid items: %+v, %+v", o.Items[0], o.Items[1])
+	}
+}
+
+func TestStruckBoxRootDoesNotPublishStatus(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div class="a-box a-text-strike">
+  <div data-component="shipmentStatus"><h4>Arriving December 24, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000001">First</a></div>
+ </div>
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Arriving December 28, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000002">Second</a></div>
+ </div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 2 {
+		t.Fatalf("got %d shipments, want 2", len(o.Shipments))
+	}
+	if o.Shipments[0].Status != ShipmentUnknown || o.Shipments[0].EstimatedStart != nil || o.Shipments[0].StatusText != "Arriving December 24, 2026" {
+		t.Fatalf("struck box root published status: %+v", o.Shipments[0])
+	}
+	if o.Shipments[1].Status != ShipmentExpected || o.Shipments[1].EstimatedStart == nil {
+		t.Fatalf("second box should still parse: %+v", o.Shipments[1])
+	}
+}
+
+func TestSingleGridDoesNotAssignStatusToSiblingStandaloneLink(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentsLeftGrid">
+  <div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000001">Delivered item</a></div>
+ </div>
+ <a href="/dp/B000000002">Standalone item</a>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 || len(o.Items) != 2 {
+		t.Fatalf("got %d shipments and %d items, want 1 and 2", len(o.Shipments), len(o.Items))
+	}
+	if len(o.Shipments[0].Items) != 1 || o.Shipments[0].Items[0].Name != "Delivered item" || o.Items[1].Name != "Standalone item" {
+		t.Fatalf("standalone link inherited grid status: shipments=%+v items=%+v", o.Shipments, o.Items)
 	}
 }

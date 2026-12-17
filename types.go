@@ -146,12 +146,13 @@ func (i *OrderItem) GetCategory() string {
 
 // OrderSummary represents basic order info from the order list page
 type OrderSummary struct {
-	ID        string
-	Date      time.Time
-	Total     float64
-	ItemCount int
-	ItemNames []string
-	DetailURL string
+	ID         string
+	Date       time.Time
+	Total      float64
+	ItemCount  int
+	ItemNames  []string
+	DetailURL  string
+	placedDate time.Time // verified placement date from header or explicit label
 }
 
 // Transaction represents a payment transaction for an order

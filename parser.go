@@ -90,12 +90,16 @@ func (p *Parser) parseOrderCard(s *goquery.Selection) (*OrderSummary, error) {
 		if containsMonth(text) {
 			if date, err := parseAmazonDate(text); err == nil {
 				order.Date = date
+				order.placedDate = date
 			}
 		}
 	})
 	if order.Date.IsZero() {
-		text := normalizedText(s)
-		if dateText := findDateText(text); dateText != "" {
+		text := headingText(s)
+		if date, ok := extractLabeledPlacementDate(text); ok {
+			order.Date = date
+			order.placedDate = date
+		} else if dateText := findDateText(text); dateText != "" {
 			if date, err := parseAmazonDate(dateText); err == nil {
 				order.Date = date
 			}
@@ -225,6 +229,18 @@ var (
 	leadingDateRegex = regexp.MustCompile(`^(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}|\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b`)
 )
 
+func extractLabeledPlacementDate(text string) (time.Time, bool) {
+	for _, at := range orderPlacedLabel.FindAllStringIndex(text, -1) {
+		rest := text[at[1]:]
+		if dateText := leadingDateRegex.FindString(rest); dateText != "" {
+			if d, err := parseAmazonDate(dateText); err == nil {
+				return d, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
 // parseLegacyOrderSummary extracts totals from Amazon's printable order
 // summary page (/gp/css/summary/print.html). It returns the placement date
 // only when explicitly labeled on the page or supplied via fallbackPlaced.
@@ -247,14 +263,8 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order, fa
 	// Order.Date when no placement source is available.
 	placed, err := parseAmazonDate(normalizedText(doc.Find("[data-component='orderDate']").First()))
 	if err != nil {
-		for _, at := range orderPlacedLabel.FindAllStringIndex(text, -1) {
-			rest := text[at[1]:]
-			if dateText := leadingDateRegex.FindString(rest); dateText != "" {
-				if d, parseErr := parseAmazonDate(dateText); parseErr == nil {
-					placed = d
-					break
-				}
-			}
+		if d, ok := extractLabeledPlacementDate(text); ok {
+			placed = d
 		}
 	}
 	if placed.IsZero() && !fallbackPlaced.IsZero() {

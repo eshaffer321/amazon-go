@@ -58,7 +58,7 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 
 		c.logger.Debug("fetching order details", "orderID", summary.ID)
 
-		order, err := c.fetchOrderDetails(summary.ID, summary.Date, parser)
+		order, err := c.fetchOrderDetails(summary.ID, summary.placedDate, parser)
 		if err != nil {
 			if isAuthOrBlockError(err) {
 				return orders, err

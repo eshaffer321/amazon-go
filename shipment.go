@@ -37,6 +37,10 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order, placed,
 			children := outermost(group, parts)
 			if children.Length() > 1 && children.Is(leftGridSelector) {
 				sections = children
+			} else if children.Length() == 1 && children.Is(leftGridSelector) &&
+				children.Find(shipmentStatusSelector).Length() > 0 &&
+				children.Find(purchasedSelector).Length() > 0 {
+				sections = children
 			} else if boxes := shipmentBoxes(group); boxes != nil {
 				sections = boxes
 			}
@@ -96,13 +100,7 @@ func purchasedLines(section *goquery.Selection, exclude map[*html.Node]bool) []*
 		}
 		row := link.ParentsUntilSelection(container).Filter(grids).First()
 		if row.Length() == 0 {
-			if title := link.ParentsUntilSelection(container).Filter(itemTitleSelector).First(); title.Length() > 0 &&
-				container.Find(itemTitleSelector).Length() > 1 &&
-				container.Find("[data-component='itemImage']").Length() == 0 {
-				row = title
-			} else {
-				row = container
-			}
+			row = nonGridRow(link, container)
 		} else if row.Is(".a-fixed-left-grid-inner") {
 			if parent := row.Parent(); parent.Is(".a-fixed-left-grid") &&
 				!parent.IsSelection(container) &&
@@ -170,6 +168,31 @@ func hasAncestorNode(node, root *goquery.Selection, set map[*html.Node]bool) boo
 	return found
 }
 
+// nonGridRow finds the enclosing purchased row for a product link when no
+// .a-fixed-left-grid wrapper is present. When container holds multiple itemTitle
+// components, each link binds to its highest ancestor inside container that
+// owns a single itemTitle (so image, title, price, and quantity stay scoped to
+// that row); image-free sibling itemTitle elements fall back to the title node.
+func nonGridRow(link, container *goquery.Selection) *goquery.Selection {
+	if container.Find(itemTitleSelector).Length() <= 1 {
+		return container
+	}
+	var enclosing *goquery.Selection
+	link.ParentsUntilSelection(container).Each(func(_ int, ancestor *goquery.Selection) {
+		if ancestor.Find(itemTitleSelector).Length() == 1 {
+			enclosing = ancestor
+		}
+	})
+	if enclosing != nil {
+		return enclosing
+	}
+	if title := link.ParentsUntilSelection(container).Filter(itemTitleSelector).First(); title.Length() > 0 &&
+		container.Find("[data-component='itemImage']").Length() == 0 {
+		return title
+	}
+	return container
+}
+
 func ownedFirst(row *goquery.Selection, selector string, self *html.Node, allRows map[*html.Node]bool) *goquery.Selection {
 	return row.Find(selector).FilterFunction(func(_ int, el *goquery.Selection) bool {
 		owned := true
@@ -217,7 +240,7 @@ func (s *Shipment) readStatus(status, section *goquery.Selection, ordered, refer
 	// A wholly struck heading is historical only. Keep its original
 	// wording but derive neither a current status nor dates from it.
 	const struck = "s,del,strike,.a-text-strike,.a-text-strikethrough,[style*='line-through']"
-	if status.Is(struck) || (section != nil && status.ParentsUntilSelection(section).Is(struck)) {
+	if status.Is(struck) || (section != nil && (section.Is(struck) || status.ParentsUntilSelection(section).Is(struck))) {
 		return
 	}
 	current := heading.FilterFunction(func(_ int, node *goquery.Selection) bool {
@@ -323,7 +346,8 @@ func headingText(s *goquery.Selection) string {
 		}
 		if n.Type == html.TextNode {
 			if part := strings.Join(strings.Fields(n.Data), " "); part != "" {
-				if b.Len() > 0 && !startsWithClosingPunct(part) && !endsWithOpeningPunct(b.String()) {
+				prev := b.String()
+				if b.Len() > 0 && !startsWithClosingPunct(part) && !endsWithOpeningPunct(prev) && !continuesDecimal(prev, part) {
 					b.WriteByte(' ')
 				}
 				b.WriteString(part)
@@ -348,4 +372,15 @@ func startsWithClosingPunct(s string) bool {
 
 func endsWithOpeningPunct(s string) bool {
 	return strings.HasSuffix(s, "(") || strings.HasSuffix(s, "[") || strings.HasSuffix(s, "$")
+}
+
+func continuesDecimal(prev, next string) bool {
+	if len(prev) < 2 || len(next) == 0 || prev[len(prev)-1] != '.' {
+		return false
+	}
+	return isASCIIDigit(prev[len(prev)-2]) && isASCIIDigit(next[0])
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }
