@@ -160,6 +160,43 @@ func main() {
 }
 ```
 
+### Shipment details
+
+`FetchOrder` and `FetchOrders` with `IncludeDetails: true` read shipment groups
+from the existing printable response. A split order can have both delivered
+and expected items. For example, to show just those two groups of items:
+
+```go
+for _, shipment := range order.Shipments {
+    for _, item := range shipment.Items {
+        switch shipment.Status {
+        case amazon.ShipmentDelivered:
+            fmt.Println(item.Name, "delivered", shipment.StatusText)
+        case amazon.ShipmentExpected:
+            fmt.Println(item.Name, "expected", shipment.StatusText)
+        }
+    }
+}
+```
+
+The other states are `ShipmentShipped`, `ShipmentOutForDelivery` and
+`ShipmentUnknown` (the zero value). Missing or unfamiliar headings yield
+unknown. Summary-only results and pages without recognizable groups have no
+shipments. `Order.Items` retains ungrouped lines and shares grouped item
+pointers with shipments. Separate purchased lines may repeat an ASIN.
+Delivery status alone cannot establish whether a payment was collected.
+
+`StatusText` preserves the heading, including superseded estimates. Only a
+current estimate populates the inclusive bounds. For a single date both
+bounds are equal. A trailing delivery time window stays in the heading
+text and leaves the calendar day unchanged. Only a delivered heading can
+populate `DeliveredOn`.
+Dates are calendar days at midnight UTC. Today, tomorrow and yesterday use
+the UTC day when parsing, which may differ from the day the page was saved.
+An explicit end year can anchor a range such as December 31 – January 2,
+2027. A delivery without a year must match exactly one day from the known
+order date through the reference day. Missing or ambiguous dates stay nil.
+
 Browser-profile import persists the matching fingerprint automatically. For a
 custom importer, associate the captured identity with the cookie snapshot:
 
@@ -255,6 +292,16 @@ type Order struct {
     Tax          float64
     ShippingFees float64
     Items        []*OrderItem
+    Shipments    []Shipment
+}
+
+type Shipment struct {
+    Items          []*OrderItem
+    Status         ShipmentStatus
+    StatusText     string
+    EstimatedStart *time.Time
+    EstimatedEnd   *time.Time
+    DeliveredOn    *time.Time
 }
 
 type OrderItem struct {

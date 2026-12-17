@@ -22,6 +22,30 @@ type Order struct {
 	Tax          float64
 	ShippingFees float64
 	Items        []*OrderItem
+	Shipments    []Shipment
+}
+
+// ShipmentStatus describes the explicit status of one shipment.
+type ShipmentStatus string
+
+const (
+	ShipmentUnknown        ShipmentStatus = ""
+	ShipmentExpected       ShipmentStatus = "expected"
+	ShipmentShipped        ShipmentStatus = "shipped"
+	ShipmentOutForDelivery ShipmentStatus = "out_for_delivery"
+	ShipmentDelivered      ShipmentStatus = "delivered"
+)
+
+// Shipment groups purchased lines with their delivery information.
+// Items share pointers with Order.Items. Dates are optional calendar days
+// at midnight UTC. StatusText preserves the heading even for unknown states.
+type Shipment struct {
+	Items          []*OrderItem
+	Status         ShipmentStatus
+	StatusText     string
+	EstimatedStart *time.Time
+	EstimatedEnd   *time.Time
+	DeliveredOn    *time.Time
 }
 
 // GetID returns the order ID
@@ -122,12 +146,13 @@ func (i *OrderItem) GetCategory() string {
 
 // OrderSummary represents basic order info from the order list page
 type OrderSummary struct {
-	ID        string
-	Date      time.Time
-	Total     float64
-	ItemCount int
-	ItemNames []string
-	DetailURL string
+	ID         string
+	Date       time.Time
+	Total      float64
+	ItemCount  int
+	ItemNames  []string
+	DetailURL  string
+	placedDate time.Time // verified placement date from header or explicit label
 }
 
 // Transaction represents a payment transaction for an order

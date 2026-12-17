@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Detailed orders expose shipments, status headings, current delivery estimates and actual delivery dates when available, without additional requests.
+
+### Fixed
+- Separate purchased lines with the same ASIN now remain distinct in `Order.Items` and `GetItems()`, with their own quantities and prices.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added

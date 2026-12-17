@@ -90,12 +90,16 @@ func (p *Parser) parseOrderCard(s *goquery.Selection) (*OrderSummary, error) {
 		if containsMonth(text) {
 			if date, err := parseAmazonDate(text); err == nil {
 				order.Date = date
+				order.placedDate = date
 			}
 		}
 	})
 	if order.Date.IsZero() {
-		text := normalizedText(s)
-		if dateText := findDateText(text); dateText != "" {
+		text := headingText(s)
+		if date, ok := extractLabeledPlacementDate(text); ok {
+			order.Date = date
+			order.placedDate = date
+		} else if dateText := findDateText(text); dateText != "" {
 			if date, err := parseAmazonDate(dateText); err == nil {
 				order.Date = date
 			}
@@ -148,10 +152,10 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.parseOrderDetailsDoc(doc), nil
+	return p.parseOrderDetailsDoc(doc, time.Time{}, time.Now()), nil
 }
 
-func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
+func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, fallbackPlaced, reference time.Time) *Order {
 	order := &Order{}
 
 	// Extract order ID from the page
@@ -176,10 +180,10 @@ func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document) *Order {
 
 	// Parse order summary section for pricing
 	p.parseOrderSummary(doc, order)
-	p.parseLegacyOrderSummary(doc, order)
+	placed := p.parseLegacyOrderSummary(doc, order, fallbackPlaced)
 
 	// Parse items from shipments
-	p.parseShipmentItems(doc, order)
+	p.parseShipmentItems(doc, order, placed, reference)
 	p.parseLegacyItems(doc, order)
 
 	return order
@@ -220,20 +224,57 @@ func (p *Parser) parseOrderSummary(doc *goquery.Document, order *Order) {
 	}
 }
 
-// parseLegacyOrderSummary extracts totals from Amazon's printable order
-// summary page (/gp/css/summary/print.html).
-func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
-	text := normalizedText(doc.Selection)
+var (
+	orderPlacedLabel = regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
+	leadingDateRegex = regexp.MustCompile(`^(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}|\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b`)
+)
 
+func extractLabeledPlacementDate(text string) (time.Time, bool) {
+	for _, at := range orderPlacedLabel.FindAllStringIndex(text, -1) {
+		rest := text[at[1]:]
+		if dateText := leadingDateRegex.FindString(rest); dateText != "" {
+			if d, err := parseAmazonDate(dateText); err == nil {
+				return d, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// parseLegacyOrderSummary extracts totals from Amazon's printable order
+// summary page (/gp/css/summary/print.html). It returns the placement date
+// only when explicitly labeled on the page or supplied via fallbackPlaced.
+func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order, fallbackPlaced time.Time) time.Time {
+	// A shipment heading can supply a spurious first date or match the
+	// "Delivery" fee label immediately before a product price, and product
+	// titles must not supply placement labels or totals.
+	const excludedSummary = shipmentStatusSelector + ", " + purchasedSelector + ", " + itemTitleSelector
+	summary := doc.Selection
+	if doc.Find(excludedSummary).Length() > 0 {
+		summary = summary.Clone()
+		summary.Find(excludedSummary).Remove()
+	}
+	text := headingText(summary)
 	if order.ID == "" {
 		order.ID = extractOrderIDFromText(text)
 	}
-	if order.Date.IsZero() {
-		if dateText := findDateText(text); dateText != "" {
-			if date, err := parseAmazonDate(dateText); err == nil {
-				order.Date = date
-			}
+	// Only a placement label, component, or summary fallback can anchor a
+	// yearless delivery. Keep the legacy first-date fallback solely for
+	// Order.Date when no placement source is available.
+	placed, err := parseAmazonDate(normalizedText(doc.Find("[data-component='orderDate']").First()))
+	if err != nil {
+		if d, ok := extractLabeledPlacementDate(text); ok {
+			placed = d
 		}
+	}
+	if placed.IsZero() && !fallbackPlaced.IsZero() {
+		placed = fallbackPlaced.UTC().Truncate(24 * time.Hour)
+	}
+	if !placed.IsZero() {
+		order.Date = placed
+	}
+	if order.Date.IsZero() {
+		order.Date, _ = parseAmazonDate(findDateText(text))
 	}
 	if order.Subtotal == 0 {
 		order.Subtotal = parseLabeledPrice(text, `(?i)(Item\(s\)\s+Subtotal|Items?\s+Subtotal|Subtotal)`)
@@ -247,6 +288,7 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) {
 	if order.Total == 0 {
 		order.Total = parseLabeledPrice(text, `(?i)(Grand\s+Total|Order\s+Total)`)
 	}
+	return placed
 }
 
 func (p *Parser) parseLegacyItems(doc *goquery.Document, order *Order) {
@@ -277,99 +319,6 @@ func (p *Parser) parseLegacyItems(doc *goquery.Document, order *Order) {
 			Quantity: 1,
 		})
 	})
-}
-
-// parseShipmentItems extracts items from shipment sections
-func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order) {
-	// Build a map of ASIN to item name by finding all title links first
-	asinToName := make(map[string]string)
-	doc.Find("a[href*='/dp/']").Each(func(i int, link *goquery.Selection) {
-		href, exists := link.Attr("href")
-		if !exists {
-			return
-		}
-		asin := extractASINFromURL(href)
-		if asin == "" {
-			return
-		}
-		// Only use links with actual text (title links, not image links)
-		text := strings.TrimSpace(link.Text())
-		if text != "" && len(text) > 5 {
-			asinToName[asin] = text
-		}
-	})
-
-	// Find items in shipment sections
-	seenASINs := make(map[string]bool)
-	doc.Find("[data-component='shipments'], [data-component='shipmentsLeftGrid']").Each(func(i int, shipment *goquery.Selection) {
-		// Each item is usually in a row with an image and title
-		shipment.Find("a[href*='/dp/']").Each(func(j int, link *goquery.Selection) {
-			href, exists := link.Attr("href")
-			if !exists {
-				return
-			}
-
-			asin := extractASINFromURL(href)
-			if asin == "" || seenASINs[asin] {
-				return
-			}
-			seenASINs[asin] = true
-
-			item := &OrderItem{
-				ASIN: asin,
-				Name: asinToName[asin],
-			}
-
-			order.Items = append(order.Items, item)
-		})
-	})
-
-	// Parse prices for items
-	doc.Find("[data-component='unitPrice']").Each(func(i int, priceDiv *goquery.Selection) {
-		priceText := priceDiv.Find(".a-offscreen").First().Text()
-		if priceText == "" {
-			priceText = priceDiv.Find(".a-price").Text()
-		}
-		price := parsePrice(priceText)
-
-		// Associate price with item by index
-		if i < len(order.Items) {
-			order.Items[i].UnitPrice = price
-			order.Items[i].Price = price
-			if order.Items[i].Quantity == 0 {
-				order.Items[i].Quantity = 1
-			}
-		}
-	})
-
-	// Parse quantities
-	doc.Find(".od-item-view-qty").Each(func(i int, qtyDiv *goquery.Selection) {
-		qtyText := strings.TrimSpace(qtyDiv.Text())
-		qty := parseQuantity(qtyText)
-		if qty > 0 && i < len(order.Items) {
-			order.Items[i].Quantity = qty
-			if order.Items[i].UnitPrice > 0 {
-				order.Items[i].Price = order.Items[i].UnitPrice * qty
-			}
-		}
-	})
-	doc.Find("[data-component='quantity']").Each(func(i int, qtyDiv *goquery.Selection) {
-		qtyText := strings.TrimSpace(qtyDiv.Text())
-		qty := parseQuantity(qtyText)
-		if qty > 0 && i < len(order.Items) {
-			order.Items[i].Quantity = qty
-			// Update line total
-			order.Items[i].Price = order.Items[i].UnitPrice * qty
-		}
-	})
-
-	// Set default quantity of 1 for items without explicit quantity
-	for _, item := range order.Items {
-		if item.Quantity == 0 {
-			item.Quantity = 1
-			item.Price = item.UnitPrice
-		}
-	}
 }
 
 // Helper functions

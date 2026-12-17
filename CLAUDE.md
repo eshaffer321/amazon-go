@@ -20,8 +20,9 @@ This library fetches Amazon order history by parsing server-side rendered HTML (
 - `client.go` - HTTP client with cookie management, rate limiting (default 1 req/sec), and retry logic. Uses functional options pattern (`WithAccount`, `WithRateLimit`, etc.)
 - `auth.go` - Cookie persistence to `~/.amazon-go/cookies.json`. Supports multiple accounts via `CookiePathForAccount()`. Can import cookies from curl commands.
 - `parser.go` - HTML parsing with goquery. Extracts orders from list pages, order details, and payment transactions.
+- `shipment.go` and `shipment_dates.go` - Group purchased lines by shipment, preserve status headings and interpret delivery dates. Keep line identity local to each purchased row.
 - `orders.go` - Coordinates fetching: gets order summaries from list pages, optionally fetches full details for each order, fetches payment transactions.
-- `types.go` - Data structures: `Order`, `OrderItem`, `OrderSummary`, `Transaction`. Order and OrderItem have getter methods for interface compatibility.
+- `types.go` - Data structures: `Order`, `Shipment`, `OrderItem`, `OrderSummary`, `Transaction`. Order and OrderItem have getter methods for interface compatibility.
 
 **Key data flow:**
 
@@ -31,4 +32,4 @@ This library fetches Amazon order history by parsing server-side rendered HTML (
 
 **Test data:**
 
-Tests that parse HTML use files in `internal/testdata/` which are gitignored (contain personal data). Tests skip gracefully when testdata is unavailable.
+Use committed synthetic HTML and offline transports for regression tests. Optional private captures live in `internal/testdata/` which are gitignored (contain personal data). Tests skip gracefully when testdata is unavailable.
