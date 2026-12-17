@@ -46,6 +46,7 @@ func TestShipmentDates(t *testing.T) {
 		{"Delivered December 24", ShipmentDelivered, "", "", "2026-12-24"},
 		{"Delivered Thu, Dec 24", ShipmentDelivered, "", "", "2026-12-24"},
 		{"Delivered yesterday", ShipmentDelivered, "", "", "2026-12-29"},
+		{"Delivered tomorrow", ShipmentDelivered, "", "", ""},
 		{"Delivered December 19", ShipmentDelivered, "", "", ""},
 		{"Delivered December 31", ShipmentDelivered, "", "", ""},
 		{"Delivered December 30", ShipmentDelivered, "", "", "2026-12-30"},
@@ -59,7 +60,7 @@ func TestShipmentDates(t *testing.T) {
 				t.Fatal(err)
 			}
 			var s Shipment
-			s.readStatus(doc.Find("div"), ordered, reference)
+			s.readStatus(doc.Find("div"), nil, ordered, reference)
 			if s.Status != tc.status || s.StatusText != doc.Find("h4").Text() {
 				t.Fatalf("unexpected status: %+v", s)
 			}
@@ -87,7 +88,7 @@ func TestYearlessDeliveryRequiresUniqueDay(t *testing.T) {
 			t.Fatal(err)
 		}
 		var s Shipment
-		s.readStatus(doc.Selection, placed, ref)
+		s.readStatus(doc.Selection, nil, placed, ref)
 		if s.StatusText != "Delivered December 24" || s.DeliveredOn != nil || s.Status != ShipmentDelivered {
 			t.Fatalf("unexpected year inference: %+v", s)
 		}
@@ -115,7 +116,7 @@ func TestRevisedHeading(t *testing.T) {
 	}
 	var s Shipment
 	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
-	s.readStatus(doc.Find("div"), time.Time{}, ref)
+	s.readStatus(doc.Find("div"), nil, time.Time{}, ref)
 	if s.StatusText != "Arriving today Now arriving tomorrow" || s.Status != ShipmentExpected || s.EstimatedStart == nil || !s.EstimatedStart.Equal(ref.AddDate(0, 0, 1)) {
 		t.Fatalf("revised heading: %+v", s)
 	}
@@ -152,6 +153,7 @@ func TestExplicitPlacementAnchorsDelivery(t *testing.T) {
 	for _, placement := range []string{
 		`<div data-component="orderDate">December 20, 2026</div>`,
 		`<div>Order placed December 20, 2026</div>`,
+		`<div>Order placed 2026-12-20</div>`,
 		`<div>Order placed | Total</div><div>Order placed December 20, 2026</div>`,
 	} {
 		doc, err := parseAndCheckAmazonPage(strings.NewReader(`<div>Return deadline January 15, 2027</div> ` + placement + `
@@ -163,6 +165,52 @@ func TestExplicitPlacementAnchorsDelivery(t *testing.T) {
 		if o.Date.Format(time.DateOnly) != "2026-12-20" || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil || o.Shipments[0].DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
 			t.Fatalf("unexpected placement or delivery: %+v", o)
 		}
+	}
+}
+
+func TestProductTitleCannotAnchorPlacementDate(t *testing.T) {
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	const html = `<div data-component="shipments">
+		<div data-component="shipmentStatus"><h4>Delivered December 24</h4></div>
+		<div data-component="purchasedItems">
+			<div data-component="itemTitle"><a href="/dp/B000000001">Order Placed December 20, 2026 Planner</a></div>
+		</div>
+	</div>`
+	doc, err := parseAndCheckAmazonPage(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := NewParser().parseOrderDetailsDoc(doc, time.Time{}, ref)
+	if len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn != nil {
+		t.Fatalf("product title anchored delivery year: %+v", o)
+	}
+}
+
+func TestRelativeDeliveryRespectsOrderBounds(t *testing.T) {
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	if got := deliveryDay("yesterday", ref, ref); got != nil {
+		t.Fatalf("yesterday before order date should be nil, got %v", got)
+	}
+	if got := deliveryDay("tomorrow", ref.AddDate(0, 0, -5), ref); got != nil {
+		t.Fatalf("tomorrow delivery should be nil, got %v", got)
+	}
+	if got := deliveryDay("today", ref, ref); got == nil || !got.Equal(ref) {
+		t.Fatalf("today on order date should resolve to %v, got %v", ref, got)
+	}
+}
+
+func TestStruckStatusWrapperIgnored(t *testing.T) {
+	const html = `<div data-component="shipments"><s><div data-component="shipmentStatus"><h4>Arriving December 24, 2026</h4></div></s></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 {
+		t.Fatalf("got %d shipments, want 1", len(o.Shipments))
+	}
+	s := o.Shipments[0]
+	if s.StatusText != "Arriving December 24, 2026" || s.Status != ShipmentUnknown || s.EstimatedStart != nil || s.EstimatedEnd != nil {
+		t.Fatalf("struck status wrapper published current estimate: %+v", s)
 	}
 }
 
@@ -184,13 +232,13 @@ func TestHeadingTextPreservesPunctuation(t *testing.T) {
 func TestFallbackPlacedDateAnchorsYearlessDelivery(t *testing.T) {
 	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
 	placed := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	const html = `<div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`
+	const html = `<div>Return deadline January 15, 2027</div><div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`
 	doc, err := parseAndCheckAmazonPage(strings.NewReader(html))
 	if err != nil {
 		t.Fatal(err)
 	}
 	o := NewParser().parseOrderDetailsDoc(doc, placed, ref)
 	if o.Date.Format(time.DateOnly) != "2026-12-20" || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil || o.Shipments[0].DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
-		t.Fatalf("fallback placement did not anchor delivery: %+v", o)
+		t.Fatalf("fallback placement did not take precedence over unrelated date: %+v", o)
 	}
 }

@@ -13,21 +13,29 @@ func normalizeDateText(text string) string {
 	return strings.TrimSpace(weekdayPrefix.ReplaceAllString(text, ""))
 }
 
+func relativeDay(text string, reference time.Time) (*time.Time, bool) {
+	switch strings.ToLower(normalizeDateText(text)) {
+	case "today":
+		day := reference
+		return &day, true
+	case "tomorrow":
+		day := reference.AddDate(0, 0, 1)
+		return &day, true
+	case "yesterday":
+		day := reference.AddDate(0, 0, -1)
+		return &day, true
+	default:
+		return nil, false
+	}
+}
+
 // Shipment dates are calendar days. A caller supplies the same UTC midnight
 // for all relative dates on one page.
 func shipmentDay(text string, reference time.Time) *time.Time {
-	text = normalizeDateText(text)
-	switch strings.ToLower(text) {
-	case "today":
-		return &reference
-	case "tomorrow":
-		day := reference.AddDate(0, 0, 1)
-		return &day
-	case "yesterday":
-		day := reference.AddDate(0, 0, -1)
-		return &day
+	if day, ok := relativeDay(text, reference); ok {
+		return day
 	}
-	if day, err := parseAmazonDate(text); err == nil {
+	if day, err := parseAmazonDate(normalizeDateText(text)); err == nil {
 		return &day
 	}
 	return nil
@@ -44,8 +52,14 @@ func monthDay(text string) (time.Time, bool) {
 }
 
 func deliveryDay(text string, ordered, reference time.Time) *time.Time {
-	if day := shipmentDay(text, reference); day != nil {
+	if day, ok := relativeDay(text, reference); ok {
+		if day.After(reference) || (!ordered.IsZero() && day.Before(ordered)) {
+			return nil
+		}
 		return day
+	}
+	if day, err := parseAmazonDate(normalizeDateText(text)); err == nil {
+		return &day
 	}
 	partial, ok := monthDay(text)
 	if !ok || ordered.IsZero() {

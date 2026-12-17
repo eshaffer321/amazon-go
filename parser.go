@@ -176,13 +176,7 @@ func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, fallbackPlaced, ref
 
 	// Parse order summary section for pricing
 	p.parseOrderSummary(doc, order)
-	placed := p.parseLegacyOrderSummary(doc, order)
-	if placed.IsZero() && !fallbackPlaced.IsZero() {
-		placed = fallbackPlaced.UTC().Truncate(24 * time.Hour)
-	}
-	if order.Date.IsZero() && !fallbackPlaced.IsZero() {
-		order.Date = fallbackPlaced
-	}
+	placed := p.parseLegacyOrderSummary(doc, order, fallbackPlaced)
 
 	// Parse items from shipments
 	p.parseShipmentItems(doc, order, placed, reference)
@@ -226,36 +220,45 @@ func (p *Parser) parseOrderSummary(doc *goquery.Document, order *Order) {
 	}
 }
 
-var orderPlacedLabel = regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
+var (
+	orderPlacedLabel = regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
+	leadingDateRegex = regexp.MustCompile(`^(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}|\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b`)
+)
 
 // parseLegacyOrderSummary extracts totals from Amazon's printable order
 // summary page (/gp/css/summary/print.html). It returns the placement date
-// only when the page labels it as such.
-func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) time.Time {
+// only when explicitly labeled on the page or supplied via fallbackPlaced.
+func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order, fallbackPlaced time.Time) time.Time {
 	// A shipment heading can supply a spurious first date or match the
-	// "Delivery" fee label immediately before a product price.
+	// "Delivery" fee label immediately before a product price, and product
+	// titles must not supply placement labels or totals.
+	const excludedSummary = shipmentStatusSelector + ", " + purchasedSelector + ", " + itemTitleSelector
 	summary := doc.Selection
-	if doc.Find(shipmentStatusSelector).Length() > 0 {
+	if doc.Find(excludedSummary).Length() > 0 {
 		summary = summary.Clone()
-		summary.Find(shipmentStatusSelector).Remove()
+		summary.Find(excludedSummary).Remove()
 	}
 	text := headingText(summary)
 	if order.ID == "" {
 		order.ID = extractOrderIDFromText(text)
 	}
-	// Only a placement label or component can anchor a yearless delivery.
-	// Keep the legacy first-date fallback solely for Order.Date.
+	// Only a placement label, component, or summary fallback can anchor a
+	// yearless delivery. Keep the legacy first-date fallback solely for
+	// Order.Date when no placement source is available.
 	placed, err := parseAmazonDate(normalizedText(doc.Find("[data-component='orderDate']").First()))
 	if err != nil {
 		for _, at := range orderPlacedLabel.FindAllStringIndex(text, -1) {
 			rest := text[at[1]:]
-			if dateText := findDateText(rest); dateText != "" && strings.HasPrefix(rest, dateText) {
+			if dateText := leadingDateRegex.FindString(rest); dateText != "" {
 				if d, parseErr := parseAmazonDate(dateText); parseErr == nil {
 					placed = d
 					break
 				}
 			}
 		}
+	}
+	if placed.IsZero() && !fallbackPlaced.IsZero() {
+		placed = fallbackPlaced.UTC().Truncate(24 * time.Hour)
 	}
 	if !placed.IsZero() {
 		order.Date = placed

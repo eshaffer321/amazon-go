@@ -54,7 +54,7 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order, placed,
 			}
 			var shipment Shipment
 			status := section.Find(shipmentStatusSelector).First()
-			shipment.readStatus(status, placed, reference)
+			shipment.readStatus(status, section, placed, reference)
 			shipment.Items = purchasedLines(section, nil)
 			if len(shipment.Items) > 0 || status.Length() > 0 {
 				order.Shipments = append(order.Shipments, shipment)
@@ -96,7 +96,13 @@ func purchasedLines(section *goquery.Selection, exclude map[*html.Node]bool) []*
 		}
 		row := link.ParentsUntilSelection(container).Filter(grids).First()
 		if row.Length() == 0 {
-			row = container
+			if title := link.ParentsUntilSelection(container).Filter(itemTitleSelector).First(); title.Length() > 0 &&
+				container.Find(itemTitleSelector).Length() > 1 &&
+				container.Find("[data-component='itemImage']").Length() == 0 {
+				row = title
+			} else {
+				row = container
+			}
 		} else if row.Is(".a-fixed-left-grid-inner") {
 			if parent := row.Parent(); parent.Is(".a-fixed-left-grid") &&
 				!parent.IsSelection(container) &&
@@ -130,7 +136,11 @@ func purchasedLines(section *goquery.Selection, exclude map[*html.Node]bool) []*
 			}
 		}
 	})
-	for _, group := range groups {
+	allRows := make(map[*html.Node]bool, len(groups))
+	for node := range groups {
+		allRows[node] = true
+	}
+	for node, group := range groups {
 		// Unwrapped links must never inherit a neighboring row's or grid's price.
 		if len(group.byASIN) != 1 {
 			continue
@@ -142,7 +152,7 @@ func purchasedLines(section *goquery.Selection, exclude map[*html.Node]bool) []*
 			continue
 		}
 		for _, item := range group.byASIN {
-			readLinePrice(group.row, item)
+			readLinePrice(group.row, item, node, allRows)
 		}
 	}
 	return items
@@ -160,16 +170,31 @@ func hasAncestorNode(node, root *goquery.Selection, set map[*html.Node]bool) boo
 	return found
 }
 
-func readLinePrice(row *goquery.Selection, item *OrderItem) {
-	price := row.Find("[data-component='unitPrice']").First()
+func ownedFirst(row *goquery.Selection, selector string, self *html.Node, allRows map[*html.Node]bool) *goquery.Selection {
+	return row.Find(selector).FilterFunction(func(_ int, el *goquery.Selection) bool {
+		owned := true
+		el.ParentsUntilSelection(row).EachWithBreak(func(_ int, ancestor *goquery.Selection) bool {
+			n := ancestor.Get(0)
+			if n != self && allRows[n] {
+				owned = false
+				return false
+			}
+			return true
+		})
+		return owned
+	}).First()
+}
+
+func readLinePrice(row *goquery.Selection, item *OrderItem, self *html.Node, allRows map[*html.Node]bool) {
+	price := ownedFirst(row, "[data-component='unitPrice']", self, allRows)
 	value := price.Find(".a-offscreen").First().Text()
 	if value == "" {
 		value = price.Find(".a-price").Text()
 	}
 	item.UnitPrice = parsePrice(value)
-	qty := parseQuantity(row.Find("[data-component='quantity']").First().Text())
+	qty := parseQuantity(ownedFirst(row, "[data-component='quantity']", self, allRows).Text())
 	if qty == 0 {
-		qty = parseQuantity(row.Find(".od-item-view-qty").First().Text())
+		qty = parseQuantity(ownedFirst(row, ".od-item-view-qty", self, allRows).Text())
 	}
 	if qty > 0 {
 		item.Quantity = qty
@@ -183,7 +208,7 @@ var (
 	revisedEstimate  = regexp.MustCompile(`(?i)\bnow (?:arriving|expected)\b`)
 )
 
-func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time.Time) {
+func (s *Shipment) readStatus(status, section *goquery.Selection, ordered, reference time.Time) {
 	heading := status.Find("h1,h2,h3,h4,h5,h6")
 	if heading.Length() == 0 {
 		heading = status
@@ -192,7 +217,7 @@ func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time
 	// A wholly struck heading is historical only. Keep its original
 	// wording but derive neither a current status nor dates from it.
 	const struck = "s,del,strike,.a-text-strike,.a-text-strikethrough,[style*='line-through']"
-	if status.Is(struck) {
+	if status.Is(struck) || (section != nil && status.ParentsUntilSelection(section).Is(struck)) {
 		return
 	}
 	current := heading.FilterFunction(func(_ int, node *goquery.Selection) bool {
@@ -254,9 +279,15 @@ func shipmentBoxes(group *goquery.Selection) *goquery.Selection {
 	}
 	var outsidePurchased []*html.Node
 	outermost(group, purchasedSelector).Each(func(_ int, purchased *goquery.Selection) {
-		if !hasAncestorNode(purchased, group, boxNodes) {
-			outsidePurchased = append(outsidePurchased, purchased.Get(0))
+		if hasAncestorNode(purchased, group, boxNodes) {
+			return
 		}
+		// Do not include a purchasedItems wrapper that encloses selected boxes;
+		// any uncovered links inside it are collected separately via excluded-node scan.
+		if purchased.Find(shipmentStatusSelector).Length() > 0 {
+			return
+		}
+		outsidePurchased = append(outsidePurchased, purchased.Get(0))
 	})
 	if len(boxes) == 1 {
 		if len(outsidePurchased) == 0 {

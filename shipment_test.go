@@ -337,3 +337,66 @@ func TestLegacySummaryParsesSplitCurrencySpans(t *testing.T) {
 		t.Fatalf("unexpected totals from split currency spans: %+v", o)
 	}
 }
+
+func TestOuterGridDoesNotInheritNestedGridPriceOrQty(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="purchasedItems">
+ <div class="a-fixed-left-grid">
+  <a href="/dp/B000000001">Outer unpriced item</a>
+  <div class="a-fixed-left-grid">
+   <a href="/dp/B000000002">Nested priced item</a>
+   <div class="od-item-view-qty">3</div>
+   <div data-component="unitPrice"><span class="a-offscreen">$12.00</span></div>
+  </div>
+ </div>
+</div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 {
+		t.Fatalf("got %d items, want 2", len(o.Items))
+	}
+	if o.Items[0].UnitPrice != 0 || o.Items[0].Price != 0 || o.Items[0].Quantity != 1 {
+		t.Fatalf("outer item inherited nested price/qty: %+v", o.Items[0])
+	}
+	if o.Items[1].UnitPrice != 12 || o.Items[1].Quantity != 3 || o.Items[1].Price != 36 {
+		t.Fatalf("nested item lost price/qty: %+v", o.Items[1])
+	}
+}
+
+func TestSiblingTitleOnlyRowsKeepRepeatedASIN(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="purchasedItems">
+ <div data-component="itemTitle"><a href="/dp/B000000001">First title</a></div>
+ <div data-component="itemTitle"><a href="/dp/B000000001">Second title</a></div>
+</div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 || o.Items[0] == o.Items[1] || o.Items[0].Name != "First title" || o.Items[1].Name != "Second title" {
+		t.Fatalf("collapsed sibling itemTitle rows: %+v", o.Items)
+	}
+}
+
+func TestEnclosingPurchasedItemsWrapperDoesNotDuplicateBoxItems(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="purchasedItems">
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div>
+  <a href="/dp/B000000001">First item</a>
+ </div>
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Arriving tomorrow</h4></div>
+  <a href="/dp/B000000002">Second item</a>
+ </div>
+</div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 2 || len(o.Items) != 2 {
+		t.Fatalf("duplicated enclosing wrapper items: shipments=%d items=%d", len(o.Shipments), len(o.Items))
+	}
+	if o.Shipments[0].Items[0] != o.Items[0] || o.Shipments[1].Items[0] != o.Items[1] {
+		t.Fatalf("unexpected shipment item pointers: %+v", o.Shipments)
+	}
+}
