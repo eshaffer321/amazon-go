@@ -19,18 +19,32 @@ func TestShipmentDates(t *testing.T) {
 		{"Now arriving today 1 PM - 5 PM", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
 		{"Now arriving today 1:30 PM - 5:30 PM", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
 		{"Now arriving tomorrow 9:00 am – 11:00 am", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Arriving tomorrow by 10 PM", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Arriving today by 8:00 pm", ShipmentExpected, "2026-12-30", "2026-12-30", ""},
+		{"Arriving Thursday, December 24, 2026", ShipmentExpected, "2026-12-24", "2026-12-24", ""},
+		{"Arriving Thu, Dec 31 – Sat, Jan 2, 2027", ShipmentExpected, "2026-12-31", "2027-01-02", ""},
+		{"Arriving Thursday", ShipmentExpected, "", "", ""},
 		{"Now arriving today 9:00 AM - tomorrow 1:00 PM", ShipmentExpected, "", "", ""},
 		{"Now arriving tomorrow <s>December 28, 2026</s>", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
 		{"Now arriving tomorrow Previously expected December 28, 2026", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
 		{"Previously expected December 28, 2026 Now arriving tomorrow", ShipmentExpected, "2026-12-31", "2026-12-31", ""},
+		{"Now expected December 28, 2026", ShipmentExpected, "2026-12-28", "2026-12-28", ""},
+		{"Previously expected December 24, 2026 Now expected January 2, 2027", ShipmentExpected, "2027-01-02", "2027-01-02", ""},
+		{"Previously expected December 24, 2026", ShipmentUnknown, "", "", ""},
 		{"Now arriving later <del>December 28, 2026</del>", ShipmentExpected, "", "", ""},
 		{"Arriving December 31 – January 2, 2027", ShipmentExpected, "2026-12-31", "2027-01-02", ""},
+		{"Arriving December 31 –January 2, 2027", ShipmentExpected, "2026-12-31", "2027-01-02", ""},
+		{"Arriving today– tomorrow", ShipmentExpected, "2026-12-30", "2026-12-31", ""},
+		{"Arriving November 28 – January 5, 2027", ShipmentExpected, "2026-11-28", "2027-01-05", ""},
+		{"Arriving December 20 – February 3, 2027", ShipmentExpected, "2026-12-20", "2027-02-03", ""},
 		{"Arriving Jan 2, 2027 - Jan 1, 2027", ShipmentExpected, "", "", ""},
 		{"Arriving December 31", ShipmentExpected, "", "", ""},
 		{"Arriving December 28, 2026", ShipmentExpected, "2026-12-28", "2026-12-28", ""},
 		{"Out for delivery today", ShipmentOutForDelivery, "2026-12-30", "2026-12-30", ""},
+		{"Out for delivery today by 10 PM", ShipmentOutForDelivery, "2026-12-30", "2026-12-30", ""},
 		{"Shipped December 20, 2026", ShipmentShipped, "", "", ""},
 		{"Delivered December 24", ShipmentDelivered, "", "", "2026-12-24"},
+		{"Delivered Thu, Dec 24", ShipmentDelivered, "", "", "2026-12-24"},
 		{"Delivered yesterday", ShipmentDelivered, "", "", "2026-12-29"},
 		{"Delivered December 19", ShipmentDelivered, "", "", ""},
 		{"Delivered December 31", ShipmentDelivered, "", "", ""},
@@ -128,7 +142,7 @@ func TestUnrelatedDateCannotAnchorDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := NewParser().parseOrderDetailsDoc(doc, ref)
+	o := NewParser().parseOrderDetailsDoc(doc, time.Time{}, ref)
 	if len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn != nil {
 		t.Fatal("inferred delivery year from unrelated date")
 	}
@@ -138,15 +152,45 @@ func TestExplicitPlacementAnchorsDelivery(t *testing.T) {
 	for _, placement := range []string{
 		`<div data-component="orderDate">December 20, 2026</div>`,
 		`<div>Order placed December 20, 2026</div>`,
+		`<div>Order placed | Total</div><div>Order placed December 20, 2026</div>`,
 	} {
 		doc, err := parseAndCheckAmazonPage(strings.NewReader(`<div>Return deadline January 15, 2027</div> ` + placement + `
         <div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`))
 		if err != nil {
 			t.Fatal(err)
 		}
-		o := NewParser().parseOrderDetailsDoc(doc, time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC))
+		o := NewParser().parseOrderDetailsDoc(doc, time.Time{}, time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC))
 		if o.Date.Format(time.DateOnly) != "2026-12-20" || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil || o.Shipments[0].DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
 			t.Fatalf("unexpected placement or delivery: %+v", o)
 		}
+	}
+}
+
+func TestHeadingTextPreservesPunctuation(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="shipmentStatus"><h4><span>Delivered</span><span>December 24</span><span>, 2026</span></h4></div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 {
+		t.Fatalf("got %d shipments, want 1", len(o.Shipments))
+	}
+	s := o.Shipments[0]
+	if s.StatusText != "Delivered December 24, 2026" || s.DeliveredOn == nil || s.DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
+		t.Fatalf("unexpected heading punctuation handling: %+v", s)
+	}
+}
+
+func TestFallbackPlacedDateAnchorsYearlessDelivery(t *testing.T) {
+	ref := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	placed := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	const html = `<div data-component="shipments"><div data-component="shipmentStatus"><h4>Delivered December 24</h4></div></div>`
+	doc, err := parseAndCheckAmazonPage(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := NewParser().parseOrderDetailsDoc(doc, placed, ref)
+	if o.Date.Format(time.DateOnly) != "2026-12-20" || len(o.Shipments) != 1 || o.Shipments[0].DeliveredOn == nil || o.Shipments[0].DeliveredOn.Format(time.DateOnly) != "2026-12-24" {
+		t.Fatalf("fallback placement did not anchor delivery: %+v", o)
 	}
 }

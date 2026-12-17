@@ -206,6 +206,17 @@ func TestParseOrderDetails(t *testing.T) {
 	if len(order.Items) == 0 {
 		t.Error("Expected to parse at least one item")
 	}
+	for i, item := range order.Items {
+		if item.Name == "" || item.Name == "View your item" {
+			t.Errorf("Item %d: unexpected name %q", i, item.Name)
+		}
+	}
+	if len(order.Shipments) != 1 {
+		t.Fatalf("Expected 1 shipment, got %d", len(order.Shipments))
+	}
+	if order.Shipments[0].Status != ShipmentDelivered || order.Shipments[0].StatusText != "Delivered November 22" {
+		t.Errorf("Unexpected shipment status: %+v", order.Shipments[0])
+	}
 }
 
 func TestExtractOrderIDFromURL(t *testing.T) {

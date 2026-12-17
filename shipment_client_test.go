@@ -104,3 +104,54 @@ func TestClientFetchShipmentDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestClientFetchOrdersUsesSummaryDateForYearlessDelivery(t *testing.T) {
+	const (
+		orderID    = "111-2222222-3333333"
+		listPath   = "/gp/css/order-history"
+		detailPath = "/gp/css/summary/print.html"
+	)
+	nowUTC := time.Now().UTC().Truncate(24 * time.Hour)
+	ordered := nowUTC.AddDate(0, 0, -5)
+	delivered := nowUTC.AddDate(0, 0, -2)
+
+	listHTML := `<div class="js-order-card">
+		<a href="` + detailPath + `?orderID=` + orderID + `">Order details</a>
+		<div>Order placed ` + ordered.Format("January 2, 2006") + `</div>
+	</div>`
+	detailHTML := `<div data-component="shipments">
+		<div data-component="shipmentsLeftGrid">
+			<div data-component="shipmentStatus">
+				<h4><span>Delivered</span><span>` + delivered.Format("January 2") + `</span></h4>
+			</div>
+			<div data-component="purchasedItems">
+				<div data-component="itemTitle"><a href="/dp/B000000001">Test Widget</a></div>
+			</div>
+		</div>
+	</div>`
+
+	restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case listPath:
+			return htmlResponse(req, http.StatusOK, listHTML), nil
+		case detailPath:
+			return htmlResponse(req, http.StatusOK, detailHTML), nil
+		default:
+			return htmlResponse(req, http.StatusNotFound, ""), nil
+		}
+	}))
+	t.Cleanup(restore)
+
+	client, _ := newTestClient(t, false)
+	orders, err := client.FetchOrders(context.Background(), FetchOptions{Year: ordered.Year(), IncludeDetails: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orders) != 1 || len(orders[0].Shipments) != 1 {
+		t.Fatalf("got orders %+v, want 1 order with 1 shipment", orders)
+	}
+	shipment := orders[0].Shipments[0]
+	if shipment.Status != ShipmentDelivered || shipment.DeliveredOn == nil || !shipment.DeliveredOn.Equal(delivered) {
+		t.Fatalf("got shipment %+v, want DeliveredOn %v", shipment, delivered)
+	}
+}

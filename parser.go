@@ -148,10 +148,10 @@ func (p *Parser) ParseOrderDetails(r io.Reader) (*Order, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.parseOrderDetailsDoc(doc, time.Now()), nil
+	return p.parseOrderDetailsDoc(doc, time.Time{}, time.Now()), nil
 }
 
-func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, reference time.Time) *Order {
+func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, fallbackPlaced, reference time.Time) *Order {
 	order := &Order{}
 
 	// Extract order ID from the page
@@ -177,6 +177,12 @@ func (p *Parser) parseOrderDetailsDoc(doc *goquery.Document, reference time.Time
 	// Parse order summary section for pricing
 	p.parseOrderSummary(doc, order)
 	placed := p.parseLegacyOrderSummary(doc, order)
+	if placed.IsZero() && !fallbackPlaced.IsZero() {
+		placed = fallbackPlaced.UTC().Truncate(24 * time.Hour)
+	}
+	if order.Date.IsZero() && !fallbackPlaced.IsZero() {
+		order.Date = fallbackPlaced
+	}
 
 	// Parse items from shipments
 	p.parseShipmentItems(doc, order, placed, reference)
@@ -220,6 +226,8 @@ func (p *Parser) parseOrderSummary(doc *goquery.Document, order *Order) {
 	}
 }
 
+var orderPlacedLabel = regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
+
 // parseLegacyOrderSummary extracts totals from Amazon's printable order
 // summary page (/gp/css/summary/print.html). It returns the placement date
 // only when the page labels it as such.
@@ -231,7 +239,7 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) ti
 		summary = summary.Clone()
 		summary.Find(shipmentStatusSelector).Remove()
 	}
-	text := normalizedText(summary)
+	text := headingText(summary)
 	if order.ID == "" {
 		order.ID = extractOrderIDFromText(text)
 	}
@@ -239,15 +247,19 @@ func (p *Parser) parseLegacyOrderSummary(doc *goquery.Document, order *Order) ti
 	// Keep the legacy first-date fallback solely for Order.Date.
 	placed, err := parseAmazonDate(normalizedText(doc.Find("[data-component='orderDate']").First()))
 	if err != nil {
-		label := regexp.MustCompile(`(?i)\b(?:order placed|placed on|ordered on)\s*:?\s*`)
-		if at := label.FindStringIndex(text); at != nil {
+		for _, at := range orderPlacedLabel.FindAllStringIndex(text, -1) {
 			rest := text[at[1]:]
 			if dateText := findDateText(rest); dateText != "" && strings.HasPrefix(rest, dateText) {
-				placed, _ = parseAmazonDate(dateText)
+				if d, parseErr := parseAmazonDate(dateText); parseErr == nil {
+					placed = d
+					break
+				}
 			}
 		}
 	}
-	order.Date = placed
+	if !placed.IsZero() {
+		order.Date = placed
+	}
 	if order.Date.IsZero() {
 		order.Date, _ = parseAmazonDate(findDateText(text))
 	}

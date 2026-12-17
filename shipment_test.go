@@ -172,3 +172,62 @@ func TestPurchasedRowsWithinPageGrid(t *testing.T) {
 		t.Fatalf("got %d items, want 2", len(o.Items))
 	}
 }
+
+func TestItemConnectionsButtonDoesNotOverwriteTitle(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentsLeftGrid">
+  <div data-component="shipmentStatus"><h4><span>Delivered</span><span>December 24, 2026</span></h4></div>
+  <div data-component="purchasedItems">
+   <div class="a-fixed-left-grid"><div class="a-fixed-left-grid-inner">
+    <div data-component="itemImage"><a href="/dp/B09XV8WDY6"><img alt="Winter Hat Set"></a></div>
+    <div data-component="itemTitle"><a href="/dp/B09XV8WDY6">Winter Hat Set</a></div>
+    <div data-component="unitPrice"><span class="a-offscreen">$14.99</span></div>
+    <div data-component="itemConnections">
+     <a href="/your-orders/pop?orderId=114-9733092-9360267&amp;asin=B09XV8WDY6" class="a-button-text"> View your item </a>
+    </div>
+   </div></div>
+  </div>
+ </div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 1 || len(o.Shipments) != 1 {
+		t.Fatalf("got %d items and %d shipments, want 1 and 1", len(o.Items), len(o.Shipments))
+	}
+	item := o.Items[0]
+	if item.Name != "Winter Hat Set" || item.ASIN != "B09XV8WDY6" || item.Price != 14.99 {
+		t.Fatalf("unexpected item: %+v", item)
+	}
+}
+
+func TestShipmentBoxesWithoutLeftGridStaySeparate(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000001">Delivered item</a></div>
+ </div>
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Now expected December 28, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000002">Expected item</a></div>
+ </div>
+ <div data-component="purchasedItems"><a href="/dp/B000000003">Unassigned item</a></div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 2 || len(o.Items) != 3 {
+		t.Fatalf("got %d shipments and %d items, want 2 and 3", len(o.Shipments), len(o.Items))
+	}
+	if o.Shipments[0].Status != ShipmentDelivered || len(o.Shipments[0].Items) != 1 || o.Shipments[0].Items[0].Name != "Delivered item" {
+		t.Fatalf("unexpected first shipment: %+v", o.Shipments[0])
+	}
+	if o.Shipments[1].Status != ShipmentExpected || len(o.Shipments[1].Items) != 1 || o.Shipments[1].Items[0].Name != "Expected item" {
+		t.Fatalf("unexpected second shipment: %+v", o.Shipments[1])
+	}
+	if o.Items[2].Name != "Unassigned item" {
+		t.Fatalf("unexpected unassigned item: %+v", o.Items[2])
+	}
+}

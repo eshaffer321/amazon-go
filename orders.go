@@ -58,7 +58,7 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 
 		c.logger.Debug("fetching order details", "orderID", summary.ID)
 
-		order, err := c.fetchOrderDetails(summary.ID, parser)
+		order, err := c.fetchOrderDetails(summary.ID, summary.Date, parser)
 		if err != nil {
 			if isAuthOrBlockError(err) {
 				return orders, err
@@ -90,7 +90,7 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 // FetchOrder fetches a single order by ID
 func (c *Client) FetchOrder(ctx context.Context, orderID string) (*Order, error) {
 	parser := NewParser()
-	return c.fetchOrderDetails(orderID, parser)
+	return c.fetchOrderDetails(orderID, time.Time{}, parser)
 }
 
 // fetchOrderSummaries fetches order list pages and returns summaries
@@ -241,7 +241,7 @@ func (c *Client) buildOrderListURL(year int, startIndex int) string {
 }
 
 // fetchOrderDetails fetches and parses a single order's details
-func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, error) {
+func (c *Client) fetchOrderDetails(orderID string, placedFallback time.Time, parser *Parser) (*Order, error) {
 	u, _ := url.Parse(orderDetailsURL)
 	q := u.Query()
 	q.Set("orderID", orderID)
@@ -252,7 +252,7 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 		return nil, fmt.Errorf("failed to fetch order details: %w", err)
 	}
 
-	order := parser.parseOrderDetailsDoc(doc, time.Now())
+	order := parser.parseOrderDetailsDoc(doc, placedFallback, time.Now())
 
 	// The printable summary page can contain other orderID links; the requested
 	// order ID is the reliable identity for this fetch.
@@ -316,7 +316,7 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	parser := NewParser()
 
 	// Fetch order details
-	order, err := c.fetchOrderDetails(orderID, parser)
+	order, err := c.fetchOrderDetails(orderID, time.Time{}, parser)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to fetch order: %w", err)
 	}

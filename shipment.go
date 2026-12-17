@@ -14,6 +14,8 @@ const (
 	leftGridSelector       = "[data-component='shipmentsLeftGrid']"
 	shipmentStatusSelector = "[data-component='shipmentStatus']"
 	purchasedSelector      = "[data-component='purchasedItems']"
+	itemTitleSelector      = "[data-component='itemTitle']"
+	itemActionSelector     = "[data-component='itemConnections']"
 )
 
 // outermost returns matching containers in document order without visiting
@@ -35,6 +37,8 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order, placed,
 			children := outermost(group, parts)
 			if children.Length() > 1 && children.Is(leftGridSelector) {
 				sections = children
+			} else if boxes := shipmentBoxes(group); boxes != nil {
+				sections = boxes
 			}
 		}
 		sections.Each(func(_ int, section *goquery.Selection) {
@@ -63,9 +67,14 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 		byASIN map[string]*OrderItem
 	}
 	groups := make(map[*html.Node]*lineGroup)
+	namePriority := make(map[*OrderItem]int)
 	var items []*OrderItem
 	section.Find("a[href*='/dp/'], a[href*='asin=']").Each(func(_ int, link *goquery.Selection) {
-		asin := extractASINFromURL(link.AttrOr("href", ""))
+		if link.HasClass("a-button-text") || link.ParentsUntilSelection(section).Filter(itemActionSelector).Length() > 0 {
+			return
+		}
+		href := link.AttrOr("href", "")
+		asin := extractASINFromURL(href)
 		if asin == "" {
 			return
 		}
@@ -90,7 +99,16 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 			items = append(items, item)
 		}
 		if name := normalizedText(link); name != "" {
-			item.Name = name
+			priority := 1
+			if link.ParentsUntilSelection(row).Filter(itemTitleSelector).Length() > 0 {
+				priority = 3
+			} else if strings.Contains(href, "/dp/") {
+				priority = 2
+			}
+			if item.Name == "" || priority > namePriority[item] {
+				item.Name = name
+				namePriority[item] = priority
+			}
 		}
 	})
 	for _, group := range groups {
@@ -126,9 +144,9 @@ func readLinePrice(row *goquery.Selection, item *OrderItem) {
 }
 
 var (
-	statusPrefix     = regexp.MustCompile(`(?i)^(now arriving|arriving|out for delivery|shipped|delivered)\b`)
+	statusPrefix     = regexp.MustCompile(`(?i)^(now arriving|now expected|arriving|expected|out for delivery|shipped|delivered)\b`)
 	previousEstimate = regexp.MustCompile(`(?i)\b(previously|previous|originally|original|was)\b`)
-	revisedEstimate  = regexp.MustCompile(`(?i)\bnow arriving\b`)
+	revisedEstimate  = regexp.MustCompile(`(?i)\bnow (?:arriving|expected)\b`)
 )
 
 func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time.Time) {
@@ -165,21 +183,90 @@ func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time
 		s.EstimatedStart, s.EstimatedEnd = estimatedDays(date, reference)
 	case "shipped":
 		s.Status = ShipmentShipped
-	case "arriving", "now arriving":
+	case "arriving", "now arriving", "expected", "now expected":
 		s.Status = ShipmentExpected
 		s.EstimatedStart, s.EstimatedEnd = estimatedDays(date, reference)
 	}
 }
 
-// Amazon often puts the label and date in adjacent spans without a space.
-func headingText(heading *goquery.Selection) string {
-	var parts []string
-	heading.Contents().Each(func(_ int, child *goquery.Selection) {
-		if child.Contents().Length() > 0 {
-			parts = append(parts, headingText(child))
-		} else {
-			parts = append(parts, child.Text())
+// shipmentBoxes splits a shipments wrapper that contains multiple distinct
+// shipmentStatus boxes without shipmentsLeftGrid containers, preserving any
+// sibling purchasedItems blocks outside those boxes.
+func shipmentBoxes(group *goquery.Selection) *goquery.Selection {
+	statuses := outermost(group, shipmentStatusSelector)
+	if statuses.Length() < 2 {
+		return nil
+	}
+	boxes := make(map[*html.Node]bool)
+	statuses.Each(func(_ int, status *goquery.Selection) {
+		var box *html.Node
+		status.ParentsUntilSelection(group).Each(func(_ int, ancestor *goquery.Selection) {
+			if ancestor.Find(shipmentStatusSelector).Length() == 1 {
+				box = ancestor.Get(0)
+			}
+		})
+		if box != nil {
+			boxes[box] = true
 		}
 	})
-	return strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+	if len(boxes) < 2 {
+		return nil
+	}
+	keep := make(map[*html.Node]bool, len(boxes))
+	for node := range boxes {
+		keep[node] = true
+	}
+	outermost(group, purchasedSelector).Each(func(_ int, purchased *goquery.Selection) {
+		insideBox := false
+		purchased.ParentsUntilSelection(group).Each(func(_ int, ancestor *goquery.Selection) {
+			if boxes[ancestor.Get(0)] {
+				insideBox = true
+			}
+		})
+		if !insideBox {
+			keep[purchased.Get(0)] = true
+		}
+	})
+	return group.Find("*").FilterFunction(func(_ int, node *goquery.Selection) bool {
+		return keep[node.Get(0)]
+	})
+}
+
+// headingText extracts normalized text from a selection, inserting spaces
+// between adjacent elements (such as Amazon's adjacent status/date spans)
+// without breaking punctuation or including script/style text.
+func headingText(s *goquery.Selection) string {
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && (n.Data == "script" || n.Data == "style") {
+			return
+		}
+		if n.Type == html.TextNode {
+			if part := strings.Join(strings.Fields(n.Data), " "); part != "" {
+				if b.Len() > 0 && !startsWithClosingPunct(part) && !endsWithOpeningPunct(b.String()) {
+					b.WriteByte(' ')
+				}
+				b.WriteString(part)
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	for _, n := range s.Nodes {
+		walk(n)
+	}
+	return b.String()
+}
+
+func startsWithClosingPunct(s string) bool {
+	return strings.HasPrefix(s, ",") || strings.HasPrefix(s, ".") ||
+		strings.HasPrefix(s, ":") || strings.HasPrefix(s, ";") ||
+		strings.HasPrefix(s, ")") || strings.HasPrefix(s, "]")
+}
+
+func endsWithOpeningPunct(s string) bool {
+	return strings.HasSuffix(s, "(") || strings.HasSuffix(s, "[")
 }
