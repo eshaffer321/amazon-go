@@ -231,3 +231,109 @@ func TestShipmentBoxesWithoutLeftGridStaySeparate(t *testing.T) {
 		t.Fatalf("unexpected unassigned item: %+v", o.Items[2])
 	}
 }
+
+func TestStandaloneLinkBetweenShipmentGridsPreserved(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div data-component="shipmentsLeftGrid">
+  <div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000001">First item</a><div data-component="unitPrice"><span class="a-price">$10.00</span></div></div>
+ </div>
+ <a href="/dp/B000000002">Standalone item</a>
+ <div data-component="shipmentsLeftGrid">
+  <div data-component="shipmentStatus"><h4>Arriving tomorrow</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000003">Third item</a><div data-component="unitPrice"><span class="a-price">$15.00</span></div></div>
+ </div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 2 || len(o.Items) != 3 {
+		t.Fatalf("got %d shipments and %d items, want 2 and 3", len(o.Shipments), len(o.Items))
+	}
+	if o.Items[2].Name != "Standalone item" || o.Items[2].ASIN != "B000000002" || o.Items[2].Price != 0 {
+		t.Fatalf("unexpected standalone item: %+v", o.Items[2])
+	}
+}
+
+func TestSingleStatusBoxSplitsFromOutsidePurchasedItems(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div class="a-box">
+  <div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div>
+  <div data-component="purchasedItems"><a href="/dp/B000000001">Delivered item</a></div>
+ </div>
+ <div data-component="purchasedItems"><a href="/dp/B000000002">Unassigned item</a></div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 || len(o.Items) != 2 {
+		t.Fatalf("got %d shipments and %d items, want 1 and 2", len(o.Shipments), len(o.Items))
+	}
+	if len(o.Shipments[0].Items) != 1 || o.Shipments[0].Items[0].Name != "Delivered item" || o.Items[1].Name != "Unassigned item" {
+		t.Fatalf("unexpected grouping: shipments=%+v items=%+v", o.Shipments, o.Items)
+	}
+}
+
+func TestHeaderOnlyStatusWrapperKeepsSiblingPurchasedItems(t *testing.T) {
+	const html = `<div data-component="shipments">
+ <div class="a-row"><div data-component="shipmentStatus"><h4>Delivered December 24, 2026</h4></div></div>
+ <div data-component="purchasedItems"><a href="/dp/B000000001">Delivered item</a></div>
+</div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Shipments) != 1 || len(o.Shipments[0].Items) != 1 || o.Shipments[0].Items[0].Name != "Delivered item" {
+		t.Fatalf("header-only status wrapper split sibling items: %+v", o.Shipments)
+	}
+}
+
+func TestSharedGridWrapperKeepsNestedRowsSeparate(t *testing.T) {
+	const html = `<div data-component="shipments"><div data-component="purchasedItems">
+ <div class="a-fixed-left-grid">
+  <div class="a-fixed-left-grid">
+   <div class="a-fixed-left-grid-inner">
+    <a href="/dp/B000000001">First line</a>
+    <div data-component="unitPrice"><span class="a-offscreen">$10.00</span></div>
+   </div>
+  </div>
+  <div class="a-fixed-left-grid">
+   <div class="a-fixed-left-grid-inner">
+    <a href="/dp/B000000001">Second line</a>
+    <div data-component="unitPrice"><span class="a-offscreen">$12.00</span></div>
+   </div>
+  </div>
+ </div>
+</div></div>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Items) != 2 {
+		t.Fatalf("got %d items, want 2", len(o.Items))
+	}
+	if o.Items[0] == o.Items[1] || o.Items[0].Name != "First line" || o.Items[0].Price != 10 || o.Items[1].Name != "Second line" || o.Items[1].Price != 12 {
+		t.Fatalf("unexpected items: %+v, %+v", o.Items[0], o.Items[1])
+	}
+}
+
+func TestLegacySummaryParsesSplitCurrencySpans(t *testing.T) {
+	const html = `<html><body>
+ <div>Order #114-9733092-9360267</div>
+ <div>Order placed December 20, 2026</div>
+ <div>Item(s) Subtotal: <span>$</span><span>32.00</span></div>
+ <div>Shipping &amp; Handling: <span>$</span><span>1.00</span></div>
+ <div>Estimated tax: <span>$</span><span>2.00</span></div>
+ <div>Grand Total: <span>$</span><span>35.00</span></div>
+ <a href="/dp/B000000001">Widget Item</a>
+</body></html>`
+	o, err := NewParser().ParseOrderDetails(strings.NewReader(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Subtotal != 32 || o.ShippingFees != 1 || o.Tax != 2 || o.Total != 35 {
+		t.Fatalf("unexpected totals from split currency spans: %+v", o)
+	}
+}

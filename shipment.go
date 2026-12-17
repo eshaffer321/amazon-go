@@ -41,24 +41,33 @@ func (p *Parser) parseShipmentItems(doc *goquery.Document, order *Order, placed,
 				sections = boxes
 			}
 		}
+		covered := make(map[*html.Node]bool)
+		if sections != group {
+			for _, node := range sections.Nodes {
+				covered[node] = true
+			}
+		}
 		sections.Each(func(_ int, section *goquery.Selection) {
 			if section.Is(purchasedSelector) {
-				order.Items = append(order.Items, purchasedLines(section)...)
+				order.Items = append(order.Items, purchasedLines(section, nil)...)
 				return
 			}
 			var shipment Shipment
 			status := section.Find(shipmentStatusSelector).First()
 			shipment.readStatus(status, placed, reference)
-			shipment.Items = purchasedLines(section)
+			shipment.Items = purchasedLines(section, nil)
 			if len(shipment.Items) > 0 || status.Length() > 0 {
 				order.Shipments = append(order.Shipments, shipment)
 				order.Items = append(order.Items, shipment.Items...)
 			}
 		})
+		if len(covered) > 0 {
+			order.Items = append(order.Items, purchasedLines(group, covered)...)
+		}
 	})
 }
 
-func purchasedLines(section *goquery.Selection) []*OrderItem {
+func purchasedLines(section *goquery.Selection, exclude map[*html.Node]bool) []*OrderItem {
 	// Walk all product links in order. A partially recognized layout can
 	// contain both grid rows and standalone lines in the same shipment.
 	const grids = ".a-fixed-left-grid, .a-fixed-left-grid-inner"
@@ -70,6 +79,9 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 	namePriority := make(map[*OrderItem]int)
 	var items []*OrderItem
 	section.Find("a[href*='/dp/'], a[href*='asin=']").Each(func(_ int, link *goquery.Selection) {
+		if len(exclude) > 0 && hasAncestorNode(link, section, exclude) {
+			return
+		}
 		if link.HasClass("a-button-text") || link.ParentsUntilSelection(section).Filter(itemActionSelector).Length() > 0 {
 			return
 		}
@@ -82,9 +94,16 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 		if container.Length() == 0 {
 			container = section
 		}
-		row := link.ParentsUntilSelection(container).Filter(grids).Last()
+		row := link.ParentsUntilSelection(container).Filter(grids).First()
 		if row.Length() == 0 {
 			row = container
+		} else if row.Is(".a-fixed-left-grid-inner") {
+			if parent := row.Parent(); parent.Is(".a-fixed-left-grid") &&
+				!parent.IsSelection(container) &&
+				parent.Find(".a-fixed-left-grid").Length() == 0 &&
+				parent.Find(".a-fixed-left-grid-inner").Length() == 1 {
+				row = parent
+			}
 		}
 		key := row.Get(0)
 		group := groups[key]
@@ -112,8 +131,11 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 		}
 	})
 	for _, group := range groups {
-		// Unwrapped links must never inherit a neighboring row's price.
+		// Unwrapped links must never inherit a neighboring row's or grid's price.
 		if len(group.byASIN) != 1 {
+			continue
+		}
+		if len(exclude) > 0 && group.row.Get(0) == section.Get(0) {
 			continue
 		}
 		if !group.row.Is(grids) && group.row.Find(grids+", "+purchasedSelector).Length() > 0 {
@@ -124,6 +146,18 @@ func purchasedLines(section *goquery.Selection) []*OrderItem {
 		}
 	}
 	return items
+}
+
+func hasAncestorNode(node, root *goquery.Selection, set map[*html.Node]bool) bool {
+	found := false
+	node.ParentsUntilSelection(root).EachWithBreak(func(_ int, ancestor *goquery.Selection) bool {
+		if set[ancestor.Get(0)] {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func readLinePrice(row *goquery.Selection, item *OrderItem) {
@@ -189,44 +223,58 @@ func (s *Shipment) readStatus(status *goquery.Selection, ordered, reference time
 	}
 }
 
-// shipmentBoxes splits a shipments wrapper that contains multiple distinct
+// shipmentBoxes splits a shipments wrapper that contains distinct
 // shipmentStatus boxes without shipmentsLeftGrid containers, preserving any
-// sibling purchasedItems blocks outside those boxes.
+// sibling purchasedItems blocks outside those boxes. A single status-bearing
+// box is only split out when it already contains items and sibling
+// purchasedItems exist outside it (so header-only status wrappers stay whole).
 func shipmentBoxes(group *goquery.Selection) *goquery.Selection {
 	statuses := outermost(group, shipmentStatusSelector)
-	if statuses.Length() < 2 {
+	if statuses.Length() == 0 {
 		return nil
 	}
-	boxes := make(map[*html.Node]bool)
+	boxes := make(map[*html.Node]*goquery.Selection)
 	statuses.Each(func(_ int, status *goquery.Selection) {
-		var box *html.Node
+		var box *goquery.Selection
 		status.ParentsUntilSelection(group).Each(func(_ int, ancestor *goquery.Selection) {
 			if ancestor.Find(shipmentStatusSelector).Length() == 1 {
-				box = ancestor.Get(0)
+				box = ancestor
 			}
 		})
 		if box != nil {
-			boxes[box] = true
+			boxes[box.Get(0)] = box
 		}
 	})
-	if len(boxes) < 2 {
+	if len(boxes) == 0 {
 		return nil
 	}
-	keep := make(map[*html.Node]bool, len(boxes))
+	boxNodes := make(map[*html.Node]bool, len(boxes))
+	for node := range boxes {
+		boxNodes[node] = true
+	}
+	var outsidePurchased []*html.Node
+	outermost(group, purchasedSelector).Each(func(_ int, purchased *goquery.Selection) {
+		if !hasAncestorNode(purchased, group, boxNodes) {
+			outsidePurchased = append(outsidePurchased, purchased.Get(0))
+		}
+	})
+	if len(boxes) == 1 {
+		if len(outsidePurchased) == 0 {
+			return nil
+		}
+		for _, box := range boxes {
+			if box.Find(purchasedSelector+", a[href*='/dp/'], a[href*='asin=']").Length() == 0 {
+				return nil
+			}
+		}
+	}
+	keep := make(map[*html.Node]bool, len(boxes)+len(outsidePurchased))
 	for node := range boxes {
 		keep[node] = true
 	}
-	outermost(group, purchasedSelector).Each(func(_ int, purchased *goquery.Selection) {
-		insideBox := false
-		purchased.ParentsUntilSelection(group).Each(func(_ int, ancestor *goquery.Selection) {
-			if boxes[ancestor.Get(0)] {
-				insideBox = true
-			}
-		})
-		if !insideBox {
-			keep[purchased.Get(0)] = true
-		}
-	})
+	for _, node := range outsidePurchased {
+		keep[node] = true
+	}
 	return group.Find("*").FilterFunction(func(_ int, node *goquery.Selection) bool {
 		return keep[node.Get(0)]
 	})
@@ -268,5 +316,5 @@ func startsWithClosingPunct(s string) bool {
 }
 
 func endsWithOpeningPunct(s string) bool {
-	return strings.HasSuffix(s, "(") || strings.HasSuffix(s, "[")
+	return strings.HasSuffix(s, "(") || strings.HasSuffix(s, "[") || strings.HasSuffix(s, "$")
 }
