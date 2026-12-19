@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Upgraded `golang.org/x/net` from `v0.7.0` to `v0.60.0` to address the HTTP/2 server flow-control double-refund vulnerability (bumps minimum Go version in `go.mod` to `1.26.0`).
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
