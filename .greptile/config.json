@@ -1,0 +1,5 @@
+{
+  "autoReview": [],
+  "ignorePatterns": "go.sum\n**/testdata/**\ncurls/**\n*.db\n*.sqlite*\ncoverage.*",
+  "strictness": 2
+}
