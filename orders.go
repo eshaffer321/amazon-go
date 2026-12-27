@@ -50,9 +50,10 @@ type FetchOptions struct {
 }
 
 // FetchOrders fetches orders within the specified date range.
-// Non-fatal year-list errors are logged and skipped, and non-fatal order-detail
-// errors fall back to summary-only orders to preserve backward compatibility.
-// Use FetchOrdersWithResult to surface partial failures explicitly.
+// Non-fatal year-list errors are logged and skipped (while retaining earlier
+// pages already fetched before a mid-year pagination failure), and non-fatal
+// order-detail errors fall back to summary-only orders. Use
+// FetchOrdersWithResult to surface partial failures explicitly.
 func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, error) {
 	res, err := c.fetchOrders(ctx, opts, true)
 	return res.Orders, err
@@ -403,8 +404,8 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	// Fetch transactions
 	transactions, err := c.FetchTransactions(ctx, orderID)
 	if err != nil {
-		if isAuthOrBlockError(err) {
-			return nil, nil, err
+		if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+			return nil, nil, fatalErr
 		}
 		c.logger.Warn("failed to fetch transactions", "orderID", orderID, "error", err)
 		// Return order without transactions if transaction fetch fails
@@ -427,8 +428,8 @@ func (c *Client) FetchAllTransactions(ctx context.Context, orderIDs []string) (m
 
 		transactions, err := c.FetchTransactions(ctx, orderID)
 		if err != nil {
-			if isAuthOrBlockError(err) {
-				return result, err
+			if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+				return result, fatalErr
 			}
 			c.logger.Warn("failed to fetch transactions for order",
 				"orderID", orderID,

@@ -652,26 +652,29 @@ func TestFetchOrdersWithResult_PerRequestTimeoutVsCallerContext(t *testing.T) {
 		}
 	})
 
-	t.Run("caller ctx deadline during retry sleep stops promptly", func(t *testing.T) {
+	t.Run("caller ctx canceled during retry sleep stops promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		requests := 0
 		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			requests++
+			if requests == 1 {
+				time.AfterFunc(50*time.Millisecond, cancel)
+			}
 			return nil, errors.New("temporary reset")
 		}))
 		t.Cleanup(restore)
 
 		client := newTestClientWithOptions(t, WithMaxRetries(2))
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
 
 		start := time.Now()
 		res, err := client.FetchOrdersWithResult(ctx, FetchOptions{Year: 2026})
 		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		if len(res.Orders) != 0 || len(res.PartialErrors) != 0 {
-			t.Fatalf("got non-zero result %+v on deadline", res)
+			t.Fatalf("got non-zero result %+v on cancel", res)
 		}
 		if requests != 1 {
 			t.Fatalf("made %d requests, want 1", requests)
@@ -681,26 +684,29 @@ func TestFetchOrdersWithResult_PerRequestTimeoutVsCallerContext(t *testing.T) {
 		}
 	})
 
-	t.Run("caller ctx deadline during 429 retry sleep stops promptly", func(t *testing.T) {
+	t.Run("caller ctx canceled during 429 retry sleep stops promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		requests := 0
 		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			requests++
+			if requests == 1 {
+				time.AfterFunc(50*time.Millisecond, cancel)
+			}
 			return htmlResponse(req, http.StatusTooManyRequests, "rate limited"), nil
 		}))
 		t.Cleanup(restore)
 
 		client := newTestClientWithOptions(t, WithMaxRetries(2))
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
 
 		start := time.Now()
 		res, err := client.FetchOrdersWithResult(ctx, FetchOptions{Year: 2026})
 		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		if len(res.Orders) != 0 || len(res.PartialErrors) != 0 {
-			t.Fatalf("got non-zero result %+v on deadline", res)
+			t.Fatalf("got non-zero result %+v on cancel", res)
 		}
 		if requests != 1 {
 			t.Fatalf("made %d requests, want 1", requests)
@@ -710,10 +716,15 @@ func TestFetchOrdersWithResult_PerRequestTimeoutVsCallerContext(t *testing.T) {
 		}
 	})
 
-	t.Run("caller ctx deadline during rate-limit sleep stops promptly", func(t *testing.T) {
+	t.Run("caller ctx canceled during rate-limit sleep stops promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		requests := 0
 		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			requests++
+			if requests == 1 {
+				time.AfterFunc(50*time.Millisecond, cancel)
+			}
 			return htmlResponse(req, http.StatusOK, orderListPageHTML(
 				orderCardHTML("111-1111111-1111111", "January 1, 2026", "$10.00"),
 			)), nil
@@ -721,8 +732,6 @@ func TestFetchOrdersWithResult_PerRequestTimeoutVsCallerContext(t *testing.T) {
 		t.Cleanup(restore)
 
 		client := newTestClientWithOptions(t, WithRateLimit(5*time.Second))
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
 
 		start := time.Now()
 		res, err := client.FetchOrdersWithResult(ctx, FetchOptions{
@@ -730,11 +739,11 @@ func TestFetchOrdersWithResult_PerRequestTimeoutVsCallerContext(t *testing.T) {
 			IncludeDetails: true,
 		})
 		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		if len(res.Orders) != 0 || len(res.PartialErrors) != 0 {
-			t.Fatalf("got non-zero result %+v on deadline", res)
+			t.Fatalf("got non-zero result %+v on cancel", res)
 		}
 		if requests != 1 {
 			t.Fatalf("made %d requests, want 1", requests)
@@ -970,6 +979,58 @@ func TestFetchOrdersLegacyPreservesBehavior(t *testing.T) {
 		}
 		if len(orders) != 1 || orders[0].ID != "111-1111111-1111111" {
 			t.Fatalf("orders = %+v, want [111-1111111-1111111]", orders)
+		}
+	})
+}
+
+func TestTransactionFetchersPropagateCancellation(t *testing.T) {
+	t.Run("FetchOrderWithTransactions returns context.Canceled instead of empty transactions", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "transactions") {
+				cancel()
+				return nil, errors.New("socket closed")
+			}
+			return htmlResponse(req, http.StatusOK, orderDetailHTML), nil
+		}))
+		t.Cleanup(restore)
+
+		client, _ := newTestClient(t, false)
+		order, txs, err := client.FetchOrderWithTransactions(ctx, "114-9733092-9360267")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if order != nil || txs != nil {
+			t.Fatalf("got (%v, %v), want (nil, nil)", order, txs)
+		}
+	})
+
+	t.Run("FetchAllTransactions propagates cancellation on last order", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("transactionTag") == "111-1111111-2222222" {
+				cancel()
+				return nil, errors.New("socket closed")
+			}
+			return htmlResponse(req, http.StatusOK, emptyTxPageHTML), nil
+		}))
+		t.Cleanup(restore)
+
+		client, _ := newTestClient(t, false)
+		res, err := client.FetchAllTransactions(ctx, []string{
+			"111-1111111-1111111",
+			"111-1111111-2222222",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if _, ok := res["111-1111111-1111111"]; !ok {
+			t.Fatalf("expected earlier order in partial result, got %v", res)
+		}
+		if _, ok := res["111-1111111-2222222"]; ok {
+			t.Fatalf("canceled order should not appear in result, got %v", res)
 		}
 	})
 }

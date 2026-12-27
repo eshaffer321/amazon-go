@@ -276,14 +276,8 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 			if resp != nil && resp.Body != nil {
 				resp.Body.Close()
 			}
-			if isAuthOrBlockError(err) || errors.Is(err, context.Canceled) {
-				return nil, err
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				if errors.Is(err, ctxErr) {
-					return nil, err
-				}
-				return nil, ctxErr
+			if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+				return nil, fatalErr
 			}
 			continue
 		}
