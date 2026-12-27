@@ -176,20 +176,21 @@ func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]
 			return allSummaries, partialErrors, ctxErr
 		}
 
-		summaries, err := c.fetchYearOrders(ctx, year, parser, opts)
+		yearOpts := opts
+		if opts.MaxOrders > 0 {
+			yearOpts.MaxOrders = opts.MaxOrders - len(allSummaries)
+		}
+
+		summaries, err := c.fetchYearOrders(ctx, year, parser, yearOpts)
 		var fatalErr error
 		if err != nil {
 			fatalErr = fatalFetchError(ctx, err)
 		}
 
-		// Preserve date-filtered summaries from earlier pages when a later page
-		// fails with a non-fatal error.
+		// Preserve already date-filtered summaries from earlier pages when a
+		// later page fails with a non-fatal error.
 		if fatalErr == nil {
-			for _, s := range summaries {
-				if c.isWithinDateRange(s.Date, opts) {
-					allSummaries = append(allSummaries, s)
-				}
-			}
+			allSummaries = append(allSummaries, summaries...)
 		}
 
 		if err != nil {
@@ -290,7 +291,13 @@ func (c *Client) fetchYearOrders(ctx context.Context, year int, parser *Parser, 
 			break
 		}
 
-		allSummaries = append(allSummaries, summaries...)
+		// Filter before checking MaxOrders so out-of-range summaries on early
+		// pages do not stop pagination prematurely.
+		for _, s := range summaries {
+			if c.isWithinDateRange(s.Date, opts) {
+				allSummaries = append(allSummaries, s)
+			}
+		}
 
 		// Check if we've hit the limit
 		if opts.MaxOrders > 0 && len(allSummaries) >= opts.MaxOrders {
