@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### Fixed
+- `fetchYearOrders` now filters orders with `isWithinDateRange` before counting toward `MaxOrders` (while keeping the short-page check on the unfiltered page length), so out-of-range orders on early pages no longer stop pagination prematurely and return empty results with a `nil` error.
+- `fetchOrderSummaries` now passes the remaining `MaxOrders` budget to each year fetch so multi-year queries stop once the cap is satisfied instead of fetching unneeded extra pages.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added
