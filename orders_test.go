@@ -540,13 +540,14 @@ func TestFetchOrdersWithResult_MaxOrdersAndPartialErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("truncates to MaxOrders and stops after partial year pushes count past cap", func(t *testing.T) {
-		page2Err := errors.New("year 2025 page 2 dropped")
+	t.Run("stops across years using remaining MaxOrders without fetching unneeded page", func(t *testing.T) {
 		var cards2025 []string
 		for i := 0; i < 10; i++ {
 			cards2025 = append(cards2025, orderCardHTML(fmt.Sprintf("2025-000000-%07d", i), "March 1, 2025", "$10.00"))
 		}
+		requests := 0
 		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
 			switch req.URL.Query().Get("timeFilter") {
 			case "year-2026":
 				return htmlResponse(req, http.StatusOK, orderListPageHTML(
@@ -559,7 +560,7 @@ func TestFetchOrdersWithResult_MaxOrdersAndPartialErrors(t *testing.T) {
 				if req.URL.Query().Get("startIndex") == "" {
 					return htmlResponse(req, http.StatusOK, orderListPageHTML(cards2025...)), nil
 				}
-				return nil, page2Err
+				return nil, errors.New("should not request year-2025 page 2")
 			case "year-2024":
 				t.Errorf("should not request year-2024 after reaching MaxOrders")
 				return htmlResponse(req, http.StatusInternalServerError, ""), nil
@@ -581,8 +582,113 @@ func TestFetchOrdersWithResult_MaxOrdersAndPartialErrors(t *testing.T) {
 		if len(res.Orders) != 12 {
 			t.Fatalf("len(Orders) = %d, want 12", len(res.Orders))
 		}
-		if len(res.PartialErrors) != 1 || !errors.Is(res.PartialErrors[0], page2Err) {
-			t.Fatalf("PartialErrors = %v, want [%v]", res.PartialErrors, page2Err)
+		if len(res.PartialErrors) != 0 {
+			t.Fatalf("PartialErrors = %v, want empty", res.PartialErrors)
+		}
+		if requests != 2 {
+			t.Fatalf("made %d requests, want 2", requests)
+		}
+	})
+
+	t.Run("counts only in-range summaries toward MaxOrders across pages", func(t *testing.T) {
+		var page1 []string
+		for i := 0; i < 10; i++ {
+			page1 = append(page1, orderCardHTML(fmt.Sprintf("dec-0000000-%07d", i), "December 10, 2026", "$10.00"))
+		}
+		var page2 []string
+		for i := 0; i < 5; i++ {
+			page2 = append(page2, orderCardHTML(fmt.Sprintf("mar-0000000-%07d", i), "March 15, 2026", "$10.00"))
+		}
+		for i := 0; i < 5; i++ {
+			page2 = append(page2, orderCardHTML(fmt.Sprintf("jan-0000000-%07d", i), "January 5, 2026", "$10.00"))
+		}
+		page3 := []string{
+			orderCardHTML("mar-0000000-0000005", "March 2, 2026", "$10.00"),
+			orderCardHTML("mar-0000000-0000006", "March 1, 2026", "$10.00"),
+		}
+		requests := 0
+		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
+			switch req.URL.Query().Get("startIndex") {
+			case "":
+				return htmlResponse(req, http.StatusOK, orderListPageHTML(page1...)), nil
+			case "10":
+				return htmlResponse(req, http.StatusOK, orderListPageHTML(page2...)), nil
+			case "20":
+				return htmlResponse(req, http.StatusOK, orderListPageHTML(page3...)), nil
+			default:
+				t.Errorf("unexpected startIndex: %s", req.URL.Query().Get("startIndex"))
+				return htmlResponse(req, http.StatusInternalServerError, ""), nil
+			}
+		}))
+		t.Cleanup(restore)
+
+		client, _ := newTestClient(t, false)
+		res, err := client.FetchOrdersWithResult(context.Background(), FetchOptions{
+			StartDate: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+			EndDate:   time.Date(2026, 3, 31, 0, 0, 0, 0, time.UTC),
+			MaxOrders: 10,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantIDs := []string{
+			"mar-0000000-0000000", "mar-0000000-0000001", "mar-0000000-0000002",
+			"mar-0000000-0000003", "mar-0000000-0000004", "mar-0000000-0000005",
+			"mar-0000000-0000006",
+		}
+		if got := orderIDs(res.Orders); strings.Join(got, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("Orders IDs = %v, want %v", got, wantIDs)
+		}
+		if len(res.PartialErrors) != 0 || requests != 3 {
+			t.Fatalf("got partialErrors=%d requests=%d, want 0/3", len(res.PartialErrors), requests)
+		}
+	})
+
+	t.Run("stops once in-range summaries fill MaxOrders after out-of-range page", func(t *testing.T) {
+		var page1 []string
+		for i := 0; i < 10; i++ {
+			page1 = append(page1, orderCardHTML(fmt.Sprintf("dec-0000000-%07d", i), "December 10, 2026", "$10.00"))
+		}
+		var page2 []string
+		for i := 0; i < 6; i++ {
+			page2 = append(page2, orderCardHTML(fmt.Sprintf("mar-0000000-%07d", i), "March 15, 2026", "$10.00"))
+		}
+		for i := 0; i < 4; i++ {
+			page2 = append(page2, orderCardHTML(fmt.Sprintf("jan-0000000-%07d", i), "January 5, 2026", "$10.00"))
+		}
+		requests := 0
+		restore := replaceDefaultTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requests++
+			switch req.URL.Query().Get("startIndex") {
+			case "":
+				return htmlResponse(req, http.StatusOK, orderListPageHTML(page1...)), nil
+			case "10":
+				return htmlResponse(req, http.StatusOK, orderListPageHTML(page2...)), nil
+			default:
+				return nil, errors.New("should not request page 3")
+			}
+		}))
+		t.Cleanup(restore)
+
+		client, _ := newTestClient(t, false)
+		res, err := client.FetchOrdersWithResult(context.Background(), FetchOptions{
+			StartDate: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+			EndDate:   time.Date(2026, 3, 31, 0, 0, 0, 0, time.UTC),
+			MaxOrders: 5,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantIDs := []string{
+			"mar-0000000-0000000", "mar-0000000-0000001", "mar-0000000-0000002",
+			"mar-0000000-0000003", "mar-0000000-0000004",
+		}
+		if got := orderIDs(res.Orders); strings.Join(got, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("Orders IDs = %v, want %v", got, wantIDs)
+		}
+		if len(res.PartialErrors) != 0 || requests != 2 {
+			t.Fatalf("got partialErrors=%d requests=%d, want 0/2", len(res.PartialErrors), requests)
 		}
 	})
 }
