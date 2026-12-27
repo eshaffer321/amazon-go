@@ -13,6 +13,33 @@ func isAuthOrBlockError(err error) bool {
 	return errors.Is(err, ErrSignInRequired) || errors.Is(err, ErrBlocked)
 }
 
+// fatalFetchError returns a non-nil error when err indicates an expired session,
+// throttling/block, or caller cancellation/deadline. Per-request HTTP timeouts
+// while ctx is still live return nil so composite fetchers can report them as
+// partial errors.
+func fatalFetchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isAuthOrBlockError(err) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return err
+		}
+		return ctxErr
+	}
+	return nil
+}
+
+// FetchResult holds usable orders and any non-fatal per-year pagination or
+// per-order detail errors returned by FetchOrdersWithResult.
+type FetchResult struct {
+	Orders        []*Order
+	PartialErrors []error
+}
+
 // FetchOptions specifies options for fetching orders
 type FetchOptions struct {
 	StartDate      time.Time
@@ -22,12 +49,38 @@ type FetchOptions struct {
 	IncludeDetails bool
 }
 
-// FetchOrders fetches orders within the specified date range
+// FetchOrders fetches orders within the specified date range.
+// Non-fatal year-list errors are logged and skipped (while retaining earlier
+// pages already fetched before a mid-year pagination failure), and non-fatal
+// order-detail errors fall back to summary-only orders. Use
+// FetchOrdersWithResult to surface partial failures explicitly.
 func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, error) {
+	res, err := c.fetchOrders(ctx, opts, true)
+	return res.Orders, err
+}
+
+// FetchOrdersWithResult fetches orders within the specified date range and
+// returns non-fatal per-year pagination and per-order detail failures in
+// FetchResult.PartialErrors alongside usable orders.
+//
+// Fatal errors (ErrSignInRequired, ErrBlocked, and caller context cancellation
+// or expiration) fail fast with a zero FetchResult and non-nil error. Failed
+// detail fetches are omitted from Orders instead of appending itemless summary
+// placeholders, and if non-fatal failures leave zero usable orders, a non-nil
+// error wrapping all failures is returned.
+func (c *Client) FetchOrdersWithResult(ctx context.Context, opts FetchOptions) (FetchResult, error) {
+	// WHY: Added alongside FetchOrders (instead of changing its signature) so
+	// existing callers stay compatible under a minor release (RELEASE.md).
+	// Failed detail fetches are omitted rather than stubbed so callers never
+	// confuse a failed scrape with a genuinely itemless order.
+	return c.fetchOrders(ctx, opts, false)
+}
+
+func (c *Client) fetchOrders(ctx context.Context, opts FetchOptions, includeSummaryFallback bool) (FetchResult, error) {
 	// Get order summaries first
-	summaries, err := c.fetchOrderSummaries(ctx, opts)
+	summaries, partialErrors, err := c.fetchOrderSummaries(ctx, opts)
 	if err != nil {
-		return nil, err
+		return FetchResult{}, err
 	}
 
 	c.logger.Info("fetched order summaries", "count", len(summaries))
@@ -42,7 +95,10 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 				Total: summary.Total,
 			}
 		}
-		return orders, nil
+		if !includeSummaryFallback && len(orders) == 0 && len(partialErrors) > 0 {
+			return FetchResult{}, fmt.Errorf("failed to fetch Amazon orders (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+		}
+		return FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
 	}
 
 	// Fetch full details for each order
@@ -50,29 +106,37 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 	parser := NewParser()
 
 	for _, summary := range summaries {
-		select {
-		case <-ctx.Done():
-			return orders, ctx.Err()
-		default:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if includeSummaryFallback {
+				return FetchResult{Orders: orders}, ctxErr
+			}
+			return FetchResult{}, ctxErr
 		}
 
 		c.logger.Debug("fetching order details", "orderID", summary.ID)
 
-		order, err := c.fetchOrderDetails(summary.ID, parser)
+		order, err := c.fetchOrderDetails(ctx, summary.ID, parser)
 		if err != nil {
-			if isAuthOrBlockError(err) {
-				return orders, err
+			if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+				if includeSummaryFallback {
+					return FetchResult{Orders: orders}, fatalErr
+				}
+				return FetchResult{}, fatalErr
 			}
 			c.logger.Warn("failed to fetch order details",
 				"orderID", summary.ID,
 				"error", err,
 			)
-			// Use summary data as fallback
-			orders = append(orders, &Order{
-				ID:    summary.ID,
-				Date:  summary.Date,
-				Total: summary.Total,
-			})
+			if includeSummaryFallback {
+				// Use summary data as fallback for legacy FetchOrders callers
+				orders = append(orders, &Order{
+					ID:    summary.ID,
+					Date:  summary.Date,
+					Total: summary.Total,
+				})
+				continue
+			}
+			partialErrors = append(partialErrors, fmt.Errorf("order %s: %w", summary.ID, err))
 			continue
 		}
 
@@ -84,47 +148,59 @@ func (c *Client) FetchOrders(ctx context.Context, opts FetchOptions) ([]*Order, 
 		orders = append(orders, order)
 	}
 
-	return orders, nil
+	if !includeSummaryFallback && len(orders) == 0 && len(partialErrors) > 0 {
+		return FetchResult{}, fmt.Errorf("failed to fetch Amazon orders (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
+
+	return FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
 }
 
 // FetchOrder fetches a single order by ID
 func (c *Client) FetchOrder(ctx context.Context, orderID string) (*Order, error) {
 	parser := NewParser()
-	return c.fetchOrderDetails(orderID, parser)
+	return c.fetchOrderDetails(ctx, orderID, parser)
 }
 
-// fetchOrderSummaries fetches order list pages and returns summaries
-func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]*OrderSummary, error) {
+// fetchOrderSummaries fetches order list pages and returns summaries plus any
+// non-fatal per-year pagination errors.
+func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]*OrderSummary, []error, error) {
 	parser := NewParser()
 	var allSummaries []*OrderSummary
+	var partialErrors []error
 
 	// Determine which years to fetch
 	years := c.determineYears(opts)
 
 	for _, year := range years {
-		select {
-		case <-ctx.Done():
-			return allSummaries, ctx.Err()
-		default:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return allSummaries, partialErrors, ctxErr
 		}
 
-		summaries, err := c.fetchYearOrders(year, parser, opts)
+		summaries, err := c.fetchYearOrders(ctx, year, parser, opts)
+		var fatalErr error
 		if err != nil {
-			if isAuthOrBlockError(err) {
-				return allSummaries, err
+			fatalErr = fatalFetchError(ctx, err)
+		}
+
+		// Preserve date-filtered summaries from earlier pages when a later page
+		// fails with a non-fatal error.
+		if fatalErr == nil {
+			for _, s := range summaries {
+				if c.isWithinDateRange(s.Date, opts) {
+					allSummaries = append(allSummaries, s)
+				}
+			}
+		}
+
+		if err != nil {
+			if fatalErr != nil {
+				return allSummaries, partialErrors, fatalErr
 			}
 			c.logger.Warn("failed to fetch orders for year",
 				"year", year,
 				"error", err,
 			)
-			continue
-		}
-
-		// Filter by date range if specified
-		for _, s := range summaries {
-			if c.isWithinDateRange(s.Date, opts) {
-				allSummaries = append(allSummaries, s)
-			}
+			partialErrors = append(partialErrors, err)
 		}
 
 		// Check if we have enough orders
@@ -134,7 +210,7 @@ func (c *Client) fetchOrderSummaries(ctx context.Context, opts FetchOptions) ([]
 		}
 	}
 
-	return allSummaries, nil
+	return allSummaries, partialErrors, nil
 }
 
 // determineYears returns the list of years to fetch based on options
@@ -183,12 +259,16 @@ func (c *Client) isWithinDateRange(date time.Time, opts FetchOptions) bool {
 }
 
 // fetchYearOrders fetches all orders for a specific year
-func (c *Client) fetchYearOrders(year int, parser *Parser, opts FetchOptions) ([]*OrderSummary, error) {
+func (c *Client) fetchYearOrders(ctx context.Context, year int, parser *Parser, opts FetchOptions) ([]*OrderSummary, error) {
 	var allSummaries []*OrderSummary
 	startIndex := 0
 	pageSize := 10 // Amazon typically shows 10 orders per page
 
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return allSummaries, ctxErr
+		}
+
 		// Build URL with pagination
 		orderURL := c.buildOrderListURL(year, startIndex)
 
@@ -198,9 +278,9 @@ func (c *Client) fetchYearOrders(year int, parser *Parser, opts FetchOptions) ([
 			"url", orderURL,
 		)
 
-		doc, err := c.getDocument(orderURL)
+		doc, err := c.getDocument(ctx, orderURL)
 		if err != nil {
-			return allSummaries, fmt.Errorf("failed to fetch orders: %w", err)
+			return allSummaries, fmt.Errorf("failed to fetch orders for year %d (startIndex %d): %w", year, startIndex, err)
 		}
 
 		summaries := parser.parseOrderListDoc(doc)
@@ -241,13 +321,13 @@ func (c *Client) buildOrderListURL(year int, startIndex int) string {
 }
 
 // fetchOrderDetails fetches and parses a single order's details
-func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, error) {
+func (c *Client) fetchOrderDetails(ctx context.Context, orderID string, parser *Parser) (*Order, error) {
 	u, _ := url.Parse(orderDetailsURL)
 	q := u.Query()
 	q.Set("orderID", orderID)
 	u.RawQuery = q.Encode()
 
-	doc, err := c.getDocument(u.String())
+	doc, err := c.getDocument(ctx, u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch order details: %w", err)
 	}
@@ -264,7 +344,7 @@ func (c *Client) fetchOrderDetails(orderID string, parser *Parser) (*Order, erro
 // GetOrderYears returns the list of years that have orders
 func (c *Client) GetOrderYears(ctx context.Context) ([]int, error) {
 	// Fetch and validate the order list page
-	if _, err := c.getDocument(ordersURL); err != nil {
+	if _, err := c.getDocument(ctx, ordersURL); err != nil {
 		return nil, fmt.Errorf("failed to fetch orders page: %w", err)
 	}
 
@@ -292,7 +372,7 @@ func (c *Client) FetchTransactions(ctx context.Context, orderID string) ([]*Tran
 
 	c.logger.Debug("fetching transactions", "orderID", orderID, "url", u.String())
 
-	doc, err := c.getDocument(u.String())
+	doc, err := c.getDocument(ctx, u.String())
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch transactions: %w", err)
 	}
@@ -316,7 +396,7 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	parser := NewParser()
 
 	// Fetch order details
-	order, err := c.fetchOrderDetails(orderID, parser)
+	order, err := c.fetchOrderDetails(ctx, orderID, parser)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to fetch order: %w", err)
 	}
@@ -324,8 +404,8 @@ func (c *Client) FetchOrderWithTransactions(ctx context.Context, orderID string)
 	// Fetch transactions
 	transactions, err := c.FetchTransactions(ctx, orderID)
 	if err != nil {
-		if isAuthOrBlockError(err) {
-			return nil, nil, err
+		if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+			return nil, nil, fatalErr
 		}
 		c.logger.Warn("failed to fetch transactions", "orderID", orderID, "error", err)
 		// Return order without transactions if transaction fetch fails
@@ -348,8 +428,8 @@ func (c *Client) FetchAllTransactions(ctx context.Context, orderIDs []string) (m
 
 		transactions, err := c.FetchTransactions(ctx, orderID)
 		if err != nil {
-			if isAuthOrBlockError(err) {
-				return result, err
+			if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+				return result, fatalErr
 			}
 			c.logger.Warn("failed to fetch transactions for order",
 				"orderID", orderID,

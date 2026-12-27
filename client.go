@@ -1,6 +1,7 @@
 package amazon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -209,15 +210,38 @@ func (c *Client) CookieStore() *CookieStore {
 	return c.cookieStore
 }
 
+// sleepWithContext pauses for d or until ctx is canceled or expires.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // doRequest performs an HTTP request with rate limiting and retry logic
 func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
 	c.mu.Lock()
 	// Rate limiting
 	if !c.lastRequest.IsZero() {
 		elapsed := time.Since(c.lastRequest)
 		if elapsed < c.rateLimit {
-			time.Sleep(c.rateLimit - elapsed)
+			if err := sleepWithContext(ctx, c.rateLimit-elapsed); err != nil {
+				c.mu.Unlock()
+				return nil, err
+			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return nil, err
 	}
 	c.lastRequest = time.Now()
 	c.mu.Unlock()
@@ -242,7 +266,9 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 				"attempt", attempt,
 				"url", req.URL.String(),
 			)
-			time.Sleep(time.Duration(attempt) * time.Second)
+			if err := sleepWithContext(ctx, time.Duration(attempt)*time.Second); err != nil {
+				return nil, err
+			}
 		}
 
 		resp, err = c.httpClient.Do(req)
@@ -250,8 +276,8 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 			if resp != nil && resp.Body != nil {
 				resp.Body.Close()
 			}
-			if isAuthOrBlockError(err) {
-				return nil, err
+			if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+				return nil, fatalErr
 			}
 			continue
 		}
@@ -271,7 +297,9 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 				"attempt", attempt+1,
 				"url", req.URL.String(),
 			)
-			time.Sleep(5 * time.Second)
+			if err := sleepWithContext(ctx, 5*time.Second); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -311,8 +339,8 @@ func (c *Client) persistResponseCookies(resp *http.Response) {
 // getDocument fetches an Amazon HTML page, validates that it is neither a
 // sign-in/MFA challenge nor a robot-check/captcha page, and only then persists
 // any refreshed response cookies.
-func (c *Client) getDocument(url string) (*goquery.Document, error) {
-	resp, err := c.get(url)
+func (c *Client) getDocument(ctx context.Context, url string) (*goquery.Document, error) {
+	resp, err := c.get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
@@ -357,9 +385,9 @@ func (c *Client) setCookies(req *http.Request) {
 	}
 }
 
-// get performs a GET request to the given URL
-func (c *Client) get(url string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
+// get performs a GET request to the given URL using ctx.
+func (c *Client) get(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -394,7 +422,7 @@ func (c *Client) HealthCheck() error {
 	}
 
 	// Try to fetch and validate the orders page
-	resp, err := c.get(ordersURL)
+	resp, err := c.get(context.Background(), ordersURL)
 	if err != nil {
 		return fmt.Errorf("health check failed: %w", err)
 	}
