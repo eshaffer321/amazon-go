@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+### Added
+- Added `FetchResult` and `Client.FetchOrdersWithResult(ctx, opts)` to return usable orders alongside non-fatal per-year pagination and per-order detail failures in `PartialErrors`, omitting failed detail fetches instead of appending itemless summary placeholders and returning a wrapped error if zero usable orders remain.
+
+### Fixed
+- `fetchOrderSummaries` now retains date-filtered summaries from earlier pages when a later page of the same year fails non-fatally, instead of discarding the entire year (applies to both `FetchOrdersWithResult` and `FetchOrders`), and wraps pagination errors with year and `startIndex` context.
+- Threaded `ctx` through `getDocument`, `get`, `fetchYearOrders`, `fetchOrderDetails`, `GetOrderYears`, `FetchTransactions`, and `FetchOrderWithTransactions`, and made rate-limit and retry/`429` sleeps interruptible via `sleepWithContext`.
+- Added shared `fatalFetchError(ctx, err)` handling across `doRequest`, `fetchOrders`, `fetchOrderSummaries`, `FetchOrderWithTransactions`, and `FetchAllTransactions` so caller cancellation/expiration fails fast while per-request HTTP timeouts (with a live caller `ctx`) remain non-fatal.
+
 ## [0.6.1] - 2026-12-19
 
 ### Security
